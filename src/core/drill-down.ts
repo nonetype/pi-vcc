@@ -17,7 +17,8 @@
 import { isContentBearing } from "./content";
 import { extractPath } from "./tool-args";
 import { toolCallsOf } from "./nested-calls";
-import type { SessionFile } from "./jsonl";
+import { withSessionFile, type SessionFile } from "./jsonl";
+import { scanMessages } from "./load-messages";
 import type { Message } from "@earendil-works/pi-ai";
 
 // ── Types ─────────────────────────────────────────────────────────────────
@@ -208,8 +209,36 @@ export function parseDrillDown(query: string): {
  *   #42:auth.ts:30      → lines 31-60 (default limit 30)
  *   #42:auth.ts:30:20   → lines 31-50 (custom limit 20)
  *
+ * @param sessionFile - Path to the JSONL session file
+ * @param entryIndex - The message index (#N)
+ * @param pathPattern - File path substring to match (or "file" keyword)
+ * @param full - If true, return complete content without truncation
+ * @param offset - Line offset (0-indexed) for windowed content
+ * @param limit - Max lines to show (default 30 for windowed, ignored if full=true)
+ * @returns Formatted content string
  */
 export function expandEntryFile(
+  sessionFile: string,
+  entryIndex: number,
+  pathPattern: string,
+  full = false,
+  offset?: number,
+  limit?: number,
+): string {
+  return withSessionFile(sessionFile, (file) => {
+    // Look up by #N, not array position: hidden entries still count.
+    let target: Message | undefined;
+    scanMessages(file, undefined, undefined, (ref, msg) => {
+      if (ref.index === entryIndex) target = msg;
+    });
+    const output = expandMessageFile(target, file.parts, entryIndex, pathPattern, full, offset, limit);
+    return Array.from(typeof output === "string" ? file.parts(output) : output).join("");
+  });
+}
+
+/** Recall already looked up the message while checking its branch. Stream
+ * the requested window to its output cap rather than joining it here. */
+export function expandMessageFile(
   message: Message | undefined,
   parts: SessionFile["parts"],
   entryIndex: number,

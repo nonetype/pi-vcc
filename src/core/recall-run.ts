@@ -1,10 +1,10 @@
-import { readMessage, render, scanMessages, type MessageRef } from "./load-messages";
+import { loadAllMessages, readMessage, render, scanMessages, type LoadedMessages, type MessageRef, type VisitMessage } from "./load-messages";
 import { withSessionFile, type SessionFile } from "./jsonl";
 import { searchFields } from "./render-entries";
 import { createSearch, addTouches, type TouchedFile } from "./search-entries";
 import { formatRecallEntry, formatRecallOutput, formatTouchedOutput, TOUCHED_PAGE_SIZE } from "./format-recall";
 import { activeLineage, type LineageEntryLike, type LineageSessionManagerLike } from "./lineage";
-import { expandEntryFile } from "./drill-down";
+import { expandMessageFile } from "./drill-down";
 import type { RecallScope } from "./recall-scope";
 import type { RecallRequest } from "./recall-request";
 import type { Message } from "@earendil-works/pi-ai";
@@ -13,20 +13,92 @@ export const SEARCH_PAGE_SIZE = 5;
 export const RANGE_PAGE_SIZE = 20;
 export const RECENT_COUNT = 25;
 
+/**
+ * The session as one recall call sees it. Scope is applied here, once, and
+ * every action reads through it. Explicit loads are cached per call.
+ * Tool and command actions use scan instead, keeping only the refs they need.
+ */
 export interface RecallView {
   sessionFile: string;
   scope: RecallScope;
-  sessionManager: LineageSessionManagerLike;
-  skipCustomTypes: readonly string[];
+  load(full: boolean): LoadedMessages;
+  /** The same session with scope:'all' (itself when already 'all'). */
+  widen(): RecallView;
+  /**
+   * #N of the turn in progress on the active path (its last user message and
+   * everything after it), all in the agent's context. Empty when there is no
+   * turn in progress or the context was compacted inside it.
+   */
+  currentTurn(): Set<number>;
+  /** Visit both paths once. If requested, return current-turn indices from
+   * this same pass so search needn't load a separate copy of the session. */
+  scan(file: SessionFile, visit: VisitMessage, trackTurn?: boolean): Set<number>;
 }
 
+/**
+ * `skipCustomTypes` is the setting of that name: extension messages of those
+ * types are left out of recall, as they are left out of summaries.
+ */
 export const openRecallView = (
   sessionFile: string,
   scope: RecallScope,
   sessionManager: LineageSessionManagerLike,
   skipCustomTypes: readonly string[] = [],
-): RecallView => ({ sessionFile, scope, sessionManager, skipCustomTypes });
+): RecallView => {
+  const lineage = scope === "lineage" ? activeLineage(sessionManager) : undefined;
+  const extensions = { skipTypes: skipCustomTypes };
+  const cache = new Map<boolean, LoadedMessages>();
+  let wide: RecallView | undefined;
 
+  // When searching all branches, only the active path defines the current turn.
+  const scan = (file: SessionFile, visit: VisitMessage, trackTurn = false) => {
+    const path = lineage ?? (trackTurn ? activeLineage(sessionManager) : undefined);
+    const turn = new Set<number>();
+    if (!trackTurn || !canExcludeTurn(path?.branch)) {
+      scanMessages(file, path?.ids, extensions, visit);
+      return turn;
+    }
+    scanMessages(file, path?.ids, extensions, (ref, msg) => {
+      if (ref.onPath && !ref.attached) {
+        if (msg.role === "user") turn.clear();
+        if (msg.role === "user" || turn.size) turn.add(ref.index);
+      }
+      visit(ref, msg);
+    });
+    // Pi writes the agent's message before calling the tool. A user
+    // message with nothing after it is not an in-progress tool turn.
+    if (turn.size === 1) turn.clear();
+    return turn;
+  };
+  const view: RecallView = {
+    sessionFile,
+    scope,
+    scan,
+    load(full) {
+      let loaded = cache.get(full);
+      if (!loaded) {
+        loaded = loadAllMessages(sessionFile, full, lineage?.ids, extensions);
+        cache.set(full, loaded);
+      }
+      return loaded;
+    },
+    widen() {
+      if (scope === "all") return view;
+      return (wide ??= openRecallView(sessionFile, "all", sessionManager, skipCustomTypes));
+    },
+    currentTurn() {
+      return withSessionFile(sessionFile, (file) => scan(file, () => {}, true));
+    },
+  };
+  return view;
+};
+
+/**
+ * Walk the active path back to the last user message. The tool runs from an
+ * agent message pi has already written, so a turn is in progress only when
+ * something follows that user message; a compaction in between means the
+ * start of the turn may have left the context.
+ */
 function canExcludeTurn(branch: LineageEntryLike[] | undefined): boolean {
   if (!branch) return false;
   for (let i = branch.length - 1; i >= 0; i--) {
@@ -101,6 +173,7 @@ function capOutput(file: SessionFile, output: Iterable<string>): string {
     }
   }
   if (bytes <= RECALL_OUTPUT_BYTES) return text;
+  // encodeInto stops before a character that does not fit, so none is split.
   const { read, written } = new TextEncoder().encodeInto(text, new Uint8Array(RECALL_OUTPUT_BYTES));
   return `Warning: output clipped at ${written} of ${bytes} bytes (one recall result is capped at 50 KB). ` +
     `Ask for less at once: fewer expand indices, a narrower query, or a line range for file content ('#N:path:offset:limit').\n\n` +
@@ -111,43 +184,40 @@ export const runRecall = (request: RecallRequest, view: RecallView, hints: Recal
   withSessionFile(view.sessionFile, (file) =>
     capOutput(file, withNote(ignoredNote(request), runAction(request, view, hints, file))));
 
-type Scan = (visit: (ref: MessageRef, msg: Message) => void) => void;
-
-function runAction(request: RecallRequest, view: RecallView, hints: RecallPagingHints, file: SessionFile): Output {
+const runAction = (request: RecallRequest, view: RecallView, hints: RecallPagingHints, file: SessionFile): Output => {
   const { action } = request;
   const scopeAll = view.scope === "all";
-  const skipTurn = action.kind === "search" && hints.skipCurrentTurn;
-  const lineage = !scopeAll || skipTurn ? activeLineage(view.sessionManager) : undefined;
-  const excludeTurn = skipTurn && canExcludeTurn(lineage?.branch);
-  const scan: Scan = (visit) => scanMessages(file, lineage?.ids, view.skipCustomTypes, visit);
 
   switch (action.kind) {
     case "drill": {
+      // Look up by global #N; scope only decides whether the entry is off-path.
       const t = action.target;
       let target: Message | undefined;
       let onPath = false;
-      scan((ref, msg) => {
+      view.scan(file, (ref, msg) => {
         if (ref.index !== t.index) return;
         if (ref.onPath) onPath = true;
         if (!ref.attached) target = msg;
       });
       return withNote(onPath || scopeAll ? "" : OFF_PATH_NOTE,
-        expandEntryFile(target, file.parts, t.index, t.pathPattern, t.full, t.offset, t.limit));
+        expandMessageFile(target, file.parts, t.index, t.pathPattern, t.full, t.offset, t.limit));
     }
     case "touched": {
       const files = new Map<string, TouchedFile>();
-      scan((ref, msg) => { if (ref.onPath) addTouches(files, msg, ref.index); });
+      view.scan(file, (ref, msg) => { if (ref.onPath) addTouches(files, msg, ref.index); });
       return runTouched(action.page, Array.from(files.values()));
     }
     case "expand":
-      return runExpand(action.indices, file, scan, scopeAll);
+      return runExpand(action.indices, view, file);
+
     case "range":
-      return runRange(action.range, action.page, file, scan, scopeAll);
+      return runRange(action.range, action.page, view, file);
+
     case "search":
-      return runSearch(action.query, action.page, file, scan, view.scope, hints, !!excludeTurn);
+      return runSearch(action.query, action.page, view, hints, file);
     case "recent": {
       const recent: MessageRef[] = [];
-      scan((ref) => {
+      view.scan(file, (ref) => {
         if (!ref.onPath) return;
         if (recent.length === RECENT_COUNT) recent.shift();
         recent.push(ref);
@@ -156,7 +226,7 @@ function runAction(request: RecallRequest, view: RecallView, hints: RecallPaging
       return (scopeAll ? "Scope: all\n\n" : "") + formatRecallOutput(shown, action.query);
     }
   }
-}
+};
 
 /** Tool output shown with an expanded call, clipped so one expand cannot flood the context. */
 export const PAIRED_RESULT_CHARS = 4000;
@@ -175,42 +245,46 @@ const toolCallIds = (msg: Message | undefined): string[] =>
  * Entries off the current path are served from the whole session and named in
  * a note.
  */
-function* runExpand(indices: number[], file: SessionFile, scan: Scan, scopeAll: boolean) {
-  const requested = new Set(indices);
-  const byIndex = new Map<number, MessageRef>();
-  const attached = new Map<number, MessageRef[]>();
-  const paired = new Map<number, MessageRef[]>();
-  interface PendingCall { index: number; ids: Set<string> }
+function* runExpand(indices: number[], view: RecallView, file: SessionFile) {
+  interface Expansion {
+    entry?: MessageRef;
+    attached: MessageRef[];
+    results: MessageRef[];
+  }
+  const requested = new Map<number, Expansion>();
+  for (const index of indices) requested.set(index, { attached: [], results: [] });
+
+  // A result belongs to the previous assistant call, not to a later reuse
+  // of its id. A retried assistant on a sibling branch ends only the wide
+  // lookup; it must not interrupt an active-path call.
+  interface PendingCall { expansion: Expansion; ids: Set<string> }
   let path: PendingCall | undefined;
   let wide: PendingCall | undefined;
-  function append(map: Map<number, MessageRef[]>, index: number, ref: MessageRef) {
-    const list = map.get(index);
-    if (list) list.push(ref);
-    else map.set(index, [ref]);
-  }
-  scan((ref, msg) => {
+  view.scan(file, (ref, msg) => {
+    const expansion = requested.get(ref.index);
     if (ref.attached) {
-      if (requested.has(ref.index)) append(attached, ref.index, ref);
+      expansion?.attached.push(ref);
       return;
     }
-    if (requested.has(ref.index)) byIndex.set(ref.index, ref);
-    if (ref.role === "assistant") {
-      const call = requested.has(ref.index) ? { index: ref.index, ids: new Set(toolCallIds(msg)) } : undefined;
+    if (expansion) expansion.entry = ref;
+    if (msg.role === "assistant") {
+      const call = expansion && { expansion, ids: new Set(toolCallIds(msg)) };
       if (ref.onPath) path = call;
       wide = ref.onPath ? undefined : call;
-    } else if (ref.role === "toolResult" && ref.toolCallId !== undefined) {
+    } else if (msg.role === "toolResult") {
       for (const call of [wide, ref.onPath ? path : undefined]) {
-        if (call?.ids.delete(ref.toolCallId) && !requested.has(ref.index)) append(paired, call.index, ref);
+        if (call?.ids.delete(msg.toolCallId) && !expansion) call.expansion.results.push(ref);
       }
     }
   });
-  const invalid = indices.filter((i) => !byIndex.has(i));
+
+  const invalid = indices.filter((i) => !requested.get(i)?.entry);
   if (invalid.length) {
     yield `Cannot expand indices outside session history: ${invalid.join(", ")}`;
     return;
   }
-  const offPath = indices.filter((i) => !byIndex.get(i)?.onPath).map((i) => `#${i}`);
-  if (scopeAll) yield "Scope: all\n\n";
+  const offPath = indices.filter((i) => !requested.get(i)?.entry?.onPath).map((i) => `#${i}`);
+  if (view.scope === "all") yield "Scope: all\n\n";
   if (offPath.length) yield `${offPath.join(", ")} ${offPath.length === 1 ? "is" : "are"} not on the current conversation path (edited or retried branch).\n\n`;
   if (!indices.length) { yield formatRecallOutput([]); return; }
   yield `Expanded ${indices.map((i) => `#${i}`).join(", ")}:`;
@@ -230,11 +304,12 @@ function* runExpand(indices: number[], file: SessionFile, scan: Scan, scopeAll: 
     return "\n\n" + formatRecallEntry(entry);
   }
   for (const index of indices) {
-    const ref = byIndex.get(index)!;
-    const under = (attached.get(index) ?? []).filter((other) => !ref.onPath || other.onPath);
+    const { entry, attached, results } = requested.get(index)!;
+    const ref = entry!;
+    const under = attached.filter((other) => !ref.onPath || other.onPath);
     for (const ext of under) if (ext.at.offset < ref.at.offset) yield show(ext);
     yield show(ref);
-    for (const result of paired.get(index) ?? []) yield show(result, index);
+    for (const result of results) yield show(result, index);
     for (const ext of under) if (ext.at.offset > ref.at.offset) yield show(ext);
   }
 }
@@ -244,7 +319,7 @@ function* runExpand(indices: number[], file: SessionFile, scan: Scan, scopeAll: 
  * as search and recent. Indices are the global #N space shared with summaries
  * (global-indices.ts), so a ref copied from a summary lands on its message.
  */
-function runRange(range: unknown[], page: number, file: SessionFile, scan: Scan, all: boolean): string {
+const runRange = (range: unknown[], page: number, view: RecallView, file: SessionFile): string => {
   const [from, to] = range;
   if (range.length !== 2 || !Number.isInteger(from) || !Number.isInteger(to) || (from as number) < 0 || (from as number) > (to as number)) {
     return `Invalid range ${JSON.stringify(range)}: use range:[from, to] with two #N indices, from <= to.`;
@@ -259,12 +334,12 @@ function runRange(range: unknown[], page: number, file: SessionFile, scan: Scan,
     if (ref.index < lo || ref.index > hi) return;
     if (pool.count++ >= start && pool.page.length < RANGE_PAGE_SIZE) pool.page.push(ref);
   }
-  scan((ref) => {
+  view.scan(file, (ref) => {
     if (ref.onPath) consider(path, ref);
-    if (!all && !path.count) consider(wide, ref);
+    if (!path.count) consider(wide, ref);
   });
   const fallback = !path.count && wide.count > 0;
-  const scopeAll = all || fallback;
+  const scopeAll = view.scope === "all" || fallback;
   const { count, last: lastIndex, page: entries } = fallback ? wide : path;
   if (!count) {
     return `No messages #${lo}..#${hi} in session history${lastIndex >= 0 ? ` (last entry is #${lastIndex})` : ""}.`;
@@ -285,27 +360,26 @@ function runRange(range: unknown[], page: number, file: SessionFile, scan: Scan,
     ? `\n--- Use range:[${lo}, ${hi}] page:${page + 1}${scopeAll ? " scope:'all'" : ""} for the next ${RANGE_PAGE_SIZE} ---`
     : "";
   return note + formatRecallOutput(entries.map((ref) => render(ref, readMessage(file, ref))), undefined, header) + footer;
-}
+};
 
-function runSearch(query: string, page: number, file: SessionFile, scan: Scan,
-  scope: RecallScope, hints: RecallPagingHints, excludeTurn: boolean): string {
+/**
+ * Leave the current turn out of the corpus, not just the results. Otherwise
+ * it can win the regex path, set the relative floor or fill the hit cap.
+ */
+function runSearch(query: string, page: number, view: RecallView, hints: RecallPagingHints, file: SessionFile): string {
+  let { scope } = view;
   const search = createSearch<MessageRef>(query, (ref, display) => {
     const msg = readMessage(file, ref);
     const entry = display ? render(ref, msg) : { index: ref.index, ...searchFields(msg, ref.attached) };
     return { entry, msg };
   }, file.parts);
-  const skip = new Set<number>();
   let offPath = false;
-  scan((ref, msg) => {
-    if (excludeTurn && ref.onPath && !ref.attached) {
-      if (msg.role === "user") { skip.clear(); skip.add(ref.index); }
-      else if (skip.size) skip.add(ref.index);
-    }
+  const skip = view.scan(file, (ref, msg) => {
     if (!ref.onPath) offPath = true;
-    if ((!ref.onPath && scope === "lineage") || (search.isPattern && excludeTurn)) search.add(ref);
+    // Never run an arbitrary regex on a message we might have to exclude.
+    if ((!ref.onPath && scope === "lineage") || (search.isPattern && hints.skipCurrentTurn)) search.add(ref);
     else search.add(ref, searchFields(msg, ref.attached), msg);
-  });
-  if (skip.size === 1) skip.clear();
+  }, hints.skipCurrentTurn);
   const earlier = (ref: MessageRef) => !skip.has(ref.index);
   let result = search.rank((ref) => (scope === "all" || ref.onPath) && earlier(ref));
   let note = "";

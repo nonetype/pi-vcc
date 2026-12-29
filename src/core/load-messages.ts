@@ -4,13 +4,26 @@ import { withSessionFile, type RecordLocation, type SessionFile } from "./jsonl"
 import { createGlobalIndexBuilder, isExtensionMessageEntry, isHiddenFromRecall } from "./global-indices";
 import { textOf } from "./content";
 
+export interface LoadedMessages {
+  rendered: RenderedEntry[];
+  rawMessages: Message[];
+}
+
+/**
+ * Load extension messages too, each under the `#N` of the entry it came after
+ * (or of the first entry after it, when nothing shown comes before).
+ */
+export interface ExtensionMessageOptions {
+  /** `customType` values to leave out (the `skipCustomTypes` setting). */
+  skipTypes: readonly string[];
+}
+
+/** A position, not a copy of the message. The index is shared with summaries. */
 export interface MessageRef {
   at: RecordLocation;
   index: number;
   attached: boolean;
   onPath: boolean;
-  role: string;
-  toolCallId?: string;
 }
 
 export const readMessage = (file: SessionFile, ref: MessageRef): Message => {
@@ -25,43 +38,55 @@ export const render = (ref: MessageRef, msg: Message, full = false): RenderedEnt
   return entry;
 };
 
+export type VisitMessage = (ref: MessageRef, msg: Message) => void;
+
 export function scanMessages(
   file: SessionFile,
-  lineage: Set<string> | undefined,
-  skipTypes: readonly string[] | undefined,
-  visit: (ref: MessageRef, msg: Message) => void,
+  allowedEntryIds: Set<string> | undefined,
+  extensionMessages: ExtensionMessageOptions | undefined,
+  visit: VisitMessage,
 ) {
+  // Counting rule shared with src/core/global-indices.ts — both index
+  // spaces must agree by construction.
   const places = createGlobalIndexBuilder();
+  // Extension messages with no shown entry before them, by id, until the
+  // first shown entry after them is read.
   const waiting = new Map<string, RecordLocation>();
-  const attached = (entry: any, at: RecordLocation, index: number) => {
+  const onPath = (entry: any) => !allowedEntryIds || allowedEntryIds.has(entry.id);
+
+  const pushExtensionMessage = (entry: any, at: RecordLocation, index: number) => {
     const msg = extensionMessage(entry);
     let visible = false;
     for (const part of file.parts(textOf(msg.content))) {
       if (part.trim()) { visible = true; break; }
     }
     if (!visible) return;
-    visit({ at, index, attached: true, onPath: !lineage || lineage.has(entry.id), role: "custom" }, msg);
+    visit({ at, index, attached: true, onPath: onPath(entry) }, msg);
   };
+
   file.scan((entry, at) => {
     const place = places.add(entry);
     if (place.index === undefined) {
-      if (!skipTypes || !isExtensionMessageEntry(entry) || skipTypes.includes(entry.customType)) return;
-      if (place.after !== undefined) attached(entry, at, place.after);
+      if (!extensionMessages || !isExtensionMessageEntry(entry) || extensionMessages.skipTypes.includes(entry.customType)) return;
+      if (place.after !== undefined) pushExtensionMessage(entry, at, place.after);
       else if (typeof entry.id === "string") waiting.set(entry.id, at);
       return;
     }
+
+    // In reading order: they come before the entry they are reached through,
+    // also when that entry is on another branch and is not shown here.
     for (const id of place.before ?? []) {
       const held = waiting.get(id);
       if (!held) continue;
       waiting.delete(id);
-      attached(file.read(held), held, place.index);
+      pushExtensionMessage(file.read(held), held, place.index);
     }
+
+    // A hidden entry still occupies a `#N` index (shared counting rule), but
+    // recall never renders or searches it.
     const msg = entry.message;
     if (isHiddenFromRecall(msg)) return;
-    visit({
-      at, index: place.index, attached: false, onPath: !lineage || lineage.has(entry.id),
-      role: msg.role, toolCallId: msg.toolCallId,
-    }, msg);
+    visit({ at, index: place.index, attached: false, onPath: onPath(entry) }, msg);
   });
 }
 
@@ -69,11 +94,11 @@ export const loadAllMessages = (
   sessionFile: string,
   full: boolean,
   allowedEntryIds?: Set<string>,
-  extensionMessages?: { skipTypes: readonly string[] },
-) => withSessionFile(sessionFile, (file) => {
+  extensionMessages?: ExtensionMessageOptions,
+): LoadedMessages => withSessionFile(sessionFile, (file) => {
   const rendered: RenderedEntry[] = [];
   const rawMessages: Message[] = [];
-  scanMessages(file, allowedEntryIds, extensionMessages?.skipTypes, (ref, msg) => {
+  scanMessages(file, allowedEntryIds, extensionMessages, (ref, msg) => {
     if (!ref.onPath) return;
     rendered.push(render(ref, msg, full));
     rawMessages.push(msg);
