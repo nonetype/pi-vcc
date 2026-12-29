@@ -1,11 +1,13 @@
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Message } from "@earendil-works/pi-ai";
 import { expandEntryFile } from "../src/core/drill-down";
 import * as jsonl from "../src/core/jsonl";
-import { openRecallView } from "../src/core/recall-run";
+import { openRecallView, runRecall } from "../src/core/recall-run";
+import { parseToolRequest } from "../src/core/recall-request";
+import { searchEntriesDetailed } from "../src/core/search-entries";
 import { assistantText, assistantWithToolCall, userMsg } from "./fixtures";
 
 let dir: string;
@@ -67,4 +69,23 @@ it("loads the active branch, widens by global index, and keeps the active turn",
   expect(wide.scope).toBe("all");
   expect(wide.load(false).rendered.map(({ index }) => index)).toEqual([0, 2, 3, 2, 4]);
   expect(wide.currentTurn()).toEqual(new Set([2, 4]));
+});
+
+it("aborts slow keyword and regex searches instead of returning partial results", () => {
+  const rows = Array.from({ length: 4 }, (_, i) => message(String(i), null, userMsg("alpha")));
+  const view = openRecallView(writeSession(...rows), "all", { getBranch: () => rows });
+  const { rendered, rawMessages } = view.load(false);
+  const hints = { nextPage: () => "", outOfRange: () => "" };
+  // Advance time between checkpoints instead of sleeping or using a pathological regex.
+  let elapsed = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => elapsed += 1501);
+  try {
+    for (const query of ["alpha", "a.pha"]) {
+      const error = "Search aborted: query exceeded 3000ms";
+      expect(() => searchEntriesDetailed(rendered, rawMessages, query)).toThrow(error);
+      expect(() => runRecall(parseToolRequest({ query }), view, hints)).toThrow(error);
+    }
+  } finally {
+    clock.mockRestore();
+  }
 });

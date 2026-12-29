@@ -78,8 +78,12 @@ The TSV shows nearest-rank p50 and p95, minimum and maximum latencies in ms,
 completed calls and failures. With five cold processes, p95 is the slowest
 sample. Warm samples within a process are correlated. A failure before the
 first response counts against cold. A later failure counts against warm.
-`budget` means the search guard aborted the request. `wrong-output` means the
-response failed validation. No time is imputed for failed requests.
+`budget` means the search guard aborted the request. The baseline checks a
+three-second deadline after loading the session. Streaming recall counts
+time spent matching keywords or regexes across chunks, excluding file reads
+and document preparation. Reported latency includes all of that work.
+`wrong-output` means the response failed validation. No time is imputed for
+failed requests.
 
 Memory columns are maxima in MiB. Cold peaks cover startup through the first
 response. Warm peaks are cumulative process high-water marks. RSS comes from

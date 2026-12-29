@@ -11,6 +11,8 @@ All notable changes to `@sting8k/pi-vcc` are documented in this file.
   larger than the JavaScript string limit. Expand and file previews keep the
   same 50 KB output cap. If a regex needs a single string larger than the
   engine supports, recall warns and still returns matches from other entries.
+  The three-second search budget covers keyword and regex matching, not
+  time spent reading the session file.
 
 ## [0.13.2]
 

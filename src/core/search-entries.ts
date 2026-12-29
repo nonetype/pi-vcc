@@ -97,12 +97,26 @@ const safeRegex = (pattern: string): RegExp => {
   }
 };
 
-// Backtracking guard, checked between matches rather than during file I/O.
+/**
+ * In-memory searches keep their original wall-clock deadline. File-backed
+ * searches interleave loading and matching. Charge the same 3 seconds to
+ * keyword and regex matching across all entries, not to reading the file.
+ * Aborting loudly beats returning a silently truncated match count.
+ *
+ * This is a checkpoint between chunks, not a hard per-call ceiling: JavaScript cannot
+ * interrupt a running `RegExp.test`, so a single pathological entry still runs to
+ * completion before the elapsed time is checked. That bounds the
+ * damage to one entry instead of the whole corpus, which is the point — the
+ * unbounded case was N entries multiplied by the per-entry cost.
+ */
 const SEARCH_BUDGET_MS = 3000;
-const startBudget = () => {
+
+const startBudget = (streaming: boolean) => {
+  const start = performance.now();
   let elapsed = 0;
   return (matchStart: number) => {
-    elapsed += performance.now() - matchStart;
+    const now = performance.now();
+    elapsed = streaming ? elapsed + (now - matchStart) : now - start;
     if (elapsed > SEARCH_BUDGET_MS) {
       throw new Error(
         `Search aborted: query exceeded ${SEARCH_BUDGET_MS}ms. Use fewer or more specific words; ` +
@@ -602,12 +616,14 @@ type SearchFields = Pick<RenderedEntry, "role" | "files" | "attached" | "summary
 export function createSearch<T>(
   query: string,
   load: (ref: T, display?: boolean) => { entry: RenderedEntry; msg?: Message },
-  parts: TextParts = plainText,
+  readParts?: TextParts,
   tuning?: SearchTuning,
 ) {
+  const parts = readParts ?? plainText;
   const relativeFloor = tuning?.relativeFloor ?? BM25_RELATIVE_FLOOR;
   const cap = tuning?.cap ?? SEARCH_RESULT_CAP;
   const rawQuery = query.trim();
+  const checkBudget = startBudget(readParts !== undefined);
 
   // If the query looks like a single regex pattern (contains metacharacters),
   // treat the whole thing as one pattern — don't split into terms.
@@ -621,7 +637,6 @@ export function createSearch<T>(
   // No relative-floor filtering here: regex matches are boolean (matched or
   // not), there's no score to be relative to. Only the hard cap applies.
   const regex = looksLikeRegex(rawQuery) ? safeRegex(rawQuery) : undefined;
-  const checkBudget = regex ? startBudget() : () => {};
   // With no anchors, escapes, groups or repetition, pattern length bounds
   // match width. This includes file names and prose ending in '?'.
   const whole = !!regex && /[\\^$()*+{}]/.test(rawQuery);
