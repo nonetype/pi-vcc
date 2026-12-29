@@ -49,6 +49,7 @@ export const openRecallView = (
   const extensions = { skipTypes: skipCustomTypes };
   const cache = new Map<boolean, LoadedMessages>();
   let wide: RecallView | undefined;
+  let cachedTurn: Set<number> | undefined;
 
   // When searching all branches, only the active path defines the current turn.
   const scan = (file: SessionFile, visit: VisitMessage, trackTurn = false) => {
@@ -87,7 +88,7 @@ export const openRecallView = (
       return (wide ??= openRecallView(sessionFile, "all", sessionManager, skipCustomTypes));
     },
     currentTurn() {
-      return withSessionFile(sessionFile, (file) => scan(file, () => {}, true));
+      return (cachedTurn ??= withSessionFile(sessionFile, (file) => scan(file, () => {}, true)));
     },
   };
   return view;
