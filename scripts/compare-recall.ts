@@ -45,8 +45,11 @@ const attachment = {
   type: "custom_message", id: "attachment", customType: "job-done",
   content: "attachmentonly checksum complete", display: true,
 };
+// The longer term starts before the shorter one but crosses a read boundary.
+const large = user("large", "0123456789".repeat(13136) + "-----!foobarbaz" +
+  " message".repeat(60000) + "\n한글 endmarker");
 const active = [
-  ...docs, hidden, ...writes, attachment,
+  ...docs, hidden, ...writes, attachment, large,
   user("question", "Which packet record? liveonly branchonly"),
   call("recall", "vcc_recall", { query: "Which packet record?" }),
 ];
@@ -55,8 +58,16 @@ const offPath = { ...user("alternate", "branchonly alternate wording"), parentId
 const entries = [...branch.slice(0, docs.length), offPath, ...branch.slice(docs.length)];
 const offPathIndex = docs.length;
 const firstWrite = entries.findIndex((entry) => entry.id === writes[0].id);
+const largeIndex = entries.filter((entry) => entry.type === "message").findIndex((entry) => entry.id === large.id);
 const toolCases: Record<string, unknown>[] = [
   ...queries.map((query) => ({ query })),
+  { query: "foobarbaz bar" },
+  { query: "foobarb.z" },
+  { query: "foo.*baz" },
+  { query: "한글 endmarker" },
+  { query: "endmarker absent?" },
+  { range: [largeIndex, largeIndex] },
+  { expand: [largeIndex] },
   { query: "packet", page: 2, scope: "all" },
   { query: "packet", page: 10 },
   { query: "packet.*record", page: 11 },
