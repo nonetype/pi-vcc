@@ -42,10 +42,9 @@ SIZES=10 SHAPES=many OPS=hit,range ROUNDS=1 WARM=1 node benchmarks/recall.mjs
   `hit` is at the end of the last payload. `many` matches every payload, so
   it tests the result cap only for `SHAPES=many`. `fallback` matches only the
   sibling. `expand` reads the first entry. `range` requests entries 0 to 19.
-  `OPS=multi` combines `sharedkey` and `tailneedle` with a four-character
-  term that expands into overlapping pairs. All terms share one time budget.
-  Only the last payload contains both English terms. The check expects it
-  to be the only result above the relative floor.
+  `OPS=multi` searches for `sharedkey tailneedle`. Both terms share one
+  time budget. Only the last payload contains both terms, so the check
+  expects it to be the only result above the relative floor.
   `OPS=regex` matches the same tail with `tailn.edle`. `OPS=native` uses
   `siblingonly.*` to check that an entry beyond the regex engine's string
   limit does not hide a match in another entry.
@@ -56,7 +55,7 @@ SIZES=10 SHAPES=many OPS=hit,range ROUNDS=1 WARM=1 node benchmarks/recall.mjs
   three more requests in each `hit` and `range` process. A process has a
   120-second timeout. Failures on the current tree set a nonzero exit code.
 
-Run the mixed-language search, oversized regex cases and longer series of
+Run the multi-term search, oversized regex cases and longer series of
 repeated calls separately from the default matrix.
 
 ```sh
