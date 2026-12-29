@@ -1,7 +1,12 @@
+import { constants } from "node:buffer";
+
 /** The text source is replayable. A single value in a session can exceed
  * V8's string limit, so do not join parts for ordinary keyword searches. */
 export type TextParts = (text: string) => Iterable<string>;
 
+/** A run of base64 characters this long can be encoded data (an image, a file). Shorter
+ *  ones (keys, tokens) rarely hold a chance match: a 3-letter term hits about once per
+ *  32k random chars. JSON, code and paths break a run with punctuation. */
 const BASE64_MIN = 1000;
 const BASE64 = new Uint8Array(128);
 for (const c of "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") BASE64[c.charCodeAt(0)] = 1;
@@ -62,7 +67,7 @@ export function inspectText(prefix: string, text: string, suffix: string, parts:
   return { length, encoded };
 }
 
-export function* filteredText(text: string, parts: TextParts, encoded: number[]) {
+function* filteredText(text: string, parts: TextParts, encoded: number[]) {
   let offset = 0;
   let next = 0;
   for (const chunk of parts(text)) {
@@ -79,59 +84,93 @@ export function* filteredText(text: string, parts: TextParts, encoded: number[])
   }
 }
 
-/** Global, non-overlapping literal matches, with JS /i case folding. Keep
- * only the unfinished suffix; a match ending in the last chunk is counted once. */
-export function frequencies(chunks: Iterable<string>, terms: RegExp[], widths: number[], pattern = false) {
+/** Small documents stay a single string. Only a regex whose width we cannot
+ * bound needs to materialize a large subject. Replay instead of joining it. */
+export function searchableText(
+  text: string, parts: TextParts, encoded: number[], whole: boolean, prefix = "", suffix = "",
+): Iterable<string> | null {
+  const body = encoded.length ? filteredText(text, parts, encoded) : parts(text);
+  if (Array.isArray(body) && body.length === 1) return [prefix + body[0] + suffix];
+  function* chunks(source: Iterable<string>) {
+    if (prefix) yield prefix;
+    yield* source;
+    if (suffix) yield suffix;
+  }
+  if (!whole) return chunks(body);
+
+  // RegExp.input can retain the previous subject while V8 flattens the next.
+  // Size one external buffer instead of accumulating JS strings and joining.
+  let length = 0;
+  let wide = false;
+  for (const chunk of chunks(body)) {
+    length += chunk.length;
+    if (length > constants.MAX_STRING_LENGTH) return null;
+    wide ||= /[^\x00-\xff]/.test(chunk);
+  }
+  const encoding = wide ? "utf16le" : "latin1";
+  const buffer = Buffer.allocUnsafe(length * (wide ? 2 : 1));
+  let offset = 0;
+  for (const chunk of chunks(filteredText(text, parts, encoded))) offset += buffer.write(chunk, offset, encoding);
+  if (offset !== buffer.length) throw new Error("Session changed during regex search");
+  return [buffer.toString(encoding)];
+}
+
+export interface Term {
+  term: string;
+  global: RegExp;
+}
+
+/** Count the same non-overlapping matches as text.match(/.../gi), without
+ * keeping a match array. A bounded regex can change its last match as more
+ * text arrives, so defer starts inside the overlap until the next chunk. */
+export function frequencies(
+  chunks: Iterable<string>, terms: Term[], pattern: boolean, checkBudget: (start: number) => void,
+) {
   const counts = new Array<number>(terms.length).fill(0);
   const tails = new Array<string>(terms.length).fill("");
-  for (const chunk of chunks) {
+  const count = (chunk: string, last: boolean) => {
+    const start = performance.now();
     for (let i = 0; i < terms.length; i++) {
-      const re = terms[i];
+      const { global: re, term } = terms[i];
       const hay = tails[i] + chunk;
+      const boundary = last ? Infinity : hay.length - term.length + 1;
       re.lastIndex = 0;
       let end = 0;
       if (pattern) {
-        // A match inside the overlap can change when more input arrives
-        // (e.g. an optional character or a longer alternative).
-        const boundary = widths[i] ? hay.length - widths[i] + 1 : Infinity;
         let match;
         while ((match = re.exec(hay)) && match.index < boundary) {
           counts[i]++;
           if (!match[0].length) re.lastIndex++;
           end = re.lastIndex;
         }
-        if (widths[i]) tails[i] = hay.slice(Math.max(0, end, boundary));
-        continue;
+      } else {
+        while (re.test(hay)) {
+          counts[i]++;
+          end = re.lastIndex;
+        }
       }
-      while (re.test(hay)) {
-        counts[i]++;
-        end = re.lastIndex;
-      }
-      if (widths[i] > 1) tails[i] = hay.slice(Math.max(end, hay.length - widths[i] + 1));
+      if (!last) tails[i] = hay.slice(Math.max(0, end, boundary));
     }
-  }
-  if (pattern) {
-    for (let i = 0; i < terms.length; i++) {
-      if (!widths[i]) continue;
-      const re = terms[i];
-      re.lastIndex = 0;
-      let match;
-      while ((match = re.exec(tails[i]))) {
-        counts[i]++;
-        if (!match[0].length) re.lastIndex++;
-      }
-    }
+    checkBudget(start);
+  };
+  if (Array.isArray(chunks) && chunks.length === 1) count(chunks[0], true);
+  else {
+    for (const chunk of chunks) count(chunk, false);
+    if (pattern) count("", true);
   }
   return counts;
 }
 
 /** For unanchored patterns of bounded width, every match is wholly inside
  * a chunk or starts in the last width - 1 positions of a preceding chunk. */
-export function matchesParts(chunks: Iterable<string>, re: RegExp, width: number) {
+export function matchesParts(chunks: Iterable<string>, re: RegExp, width: number, checkBudget: (start: number) => void) {
   let tail = "";
   for (const chunk of chunks) {
+    const start = performance.now();
     const text = tail + chunk;
-    if (re.test(text)) return true;
+    const hit = re.test(text);
+    checkBudget(start);
+    if (hit) return true;
     if (width > 1) tail = text.slice(1 - width);
   }
   return false;
