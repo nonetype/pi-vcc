@@ -17,7 +17,8 @@
 import { isContentBearing } from "./content";
 import { extractPath } from "./tool-args";
 import { toolCallsOf } from "./nested-calls";
-import { loadAllMessages } from "./load-messages";
+import type { SessionFile } from "./jsonl";
+import type { Message } from "@earendil-works/pi-ai";
 
 // ── Types ─────────────────────────────────────────────────────────────────
 
@@ -71,8 +72,9 @@ function findContentBearingCalls(msg: unknown): ContentBearingCall[] {
 function formatToolCallContent(
   tc: ContentBearingCall,
   entryIndex: number,
+  parts: SessionFile["parts"],
   options?: { full?: boolean; offset?: number; limit?: number },
-): string {
+): string | Iterable<string> {
   let body: string;
   if (tc.content) {
     body = tc.content;
@@ -92,61 +94,45 @@ function formatToolCallContent(
   const full = options?.full ?? false;
   const offset = options?.offset;
   const limit = options?.limit;
-  const allLines = body.split("\n");
-  const totalLines = allLines.length;
+  const header = `File: ${tc.path}\nTool: ${tc.name}\n`;
+  if (full) return header + "\n" + body;
+
   const previewLimit = 30;
-
-  if (full) {
-    // The 50 KB cap on every recall result (runRecall) applies here too.
-    return `File: ${tc.path}
-Tool: ${tc.name}
-
-${body}`;
-  }
-
-  if (offset !== undefined) {
-    // Offset-based window: show slice
-    const startLine = Math.max(0, offset);
-    const maxLines = limit ?? 30;
-    const endLine = Math.min(startLine + maxLines, totalLines);
-    const visible = allLines.slice(startLine, endLine);
-    const displayStart = startLine + 1; // 1-indexed for user display
-
-    if (visible.length === 0) {
-      return `Offset ${startLine} is beyond file length ${totalLines}. Use #${entryIndex}:${tc.path} for the first ${previewLimit} lines.`;
+  const start = Math.max(0, offset ?? 0);
+  const count = limit ?? previewLimit;
+  let windowEnd: number | undefined;
+  let pos = 0, line = 0;
+  let from = start === 0 ? 0 : -1;
+  for (const chunk of parts(body)) {
+    for (let i = chunk.indexOf("\n"); i !== -1; i = chunk.indexOf("\n", i + 1)) {
+      line++;
+      if (line === start) from = pos + i + 1;
+      if (line === start + count) windowEnd = pos + i;
     }
-
-    let result = `File: ${tc.path}
-Tool: ${tc.name}
-Lines ${displayStart}-${endLine} (of ${totalLines}):
-
-`;
-    result += visible.join("\n");
-
-    if (endLine < totalLines) {
-      result += `\n\n--- Use #${entryIndex}:${tc.path}:${endLine} or #${entryIndex}:${tc.path}:${endLine}:${maxLines} for next ${maxLines} lines, #${entryIndex}:${tc.path}:full for complete ---`;
-    } else if (offset > 0) {
-      result += `\n\n(End of file)`;
+    pos += chunk.length;
+  }
+  const total = line + 1;
+  const end = Math.min(start + count, total);
+  if (start >= end) {
+    return `Offset ${start} is beyond file length ${total}. Use #${entryIndex}:${tc.path} for the first ${previewLimit} lines.`;
+  }
+  if (offset === undefined && total <= previewLimit) return header + "\n" + body;
+  const until = windowEnd ?? pos;
+  function* output() {
+    yield header + (offset === undefined ? "\n" : `Lines ${start + 1}-${end} (of ${total}):\n\n`);
+    let at = 0;
+    for (const chunk of parts(body)) {
+      if (at >= until) break;
+      if (at + chunk.length > from) yield chunk.slice(Math.max(0, from - at), until - at);
+      at += chunk.length;
     }
-
-    return result;
+    if (offset === undefined) {
+      yield `\n\n...(${total - previewLimit} more lines — use #${entryIndex}:${tc.path}:full for complete content, or #${entryIndex}:${tc.path}:${previewLimit} for next ${previewLimit} lines)`;
+    } else if (end < total) {
+      yield `\n\n--- Use #${entryIndex}:${tc.path}:${end} or #${entryIndex}:${tc.path}:${end}:${count} for next ${count} lines, #${entryIndex}:${tc.path}:full for complete ---`;
+    } else if (offset > 0) yield "\n\n(End of file)";
   }
-
-  // Default preview mode: first ${previewLimit} lines
-  if (totalLines > previewLimit) {
-    const preview = allLines.slice(0, previewLimit).join("\n");
-    return `File: ${tc.path}
-Tool: ${tc.name}
-
-${preview}
-
-...(${totalLines - previewLimit} more lines — use #${entryIndex}:${tc.path}:full for complete content, or #${entryIndex}:${tc.path}:${previewLimit} for next ${previewLimit} lines)`;
-  }
-
-  return `File: ${tc.path}
-Tool: ${tc.name}
-
-${body}`;
+  return output();
 }
 
 // ── Parse drill-down query ────────────────────────────────────────────────
@@ -222,32 +208,18 @@ export function parseDrillDown(query: string): {
  *   #42:auth.ts:30      → lines 31-60 (default limit 30)
  *   #42:auth.ts:30:20   → lines 31-50 (custom limit 20)
  *
- * @param sessionFile - Path to the JSONL session file
- * @param entryIndex - The message index (#N)
- * @param pathPattern - File path substring to match (or "file" keyword)
- * @param full - If true, return complete content without truncation
- * @param offset - Line offset (0-indexed) for windowed content
- * @param limit - Max lines to show (default 30 for windowed, ignored if full=true)
- * @returns Formatted content string
  */
 export function expandEntryFile(
-  sessionFile: string,
+  message: Message | undefined,
+  parts: SessionFile["parts"],
   entryIndex: number,
   pathPattern: string,
   full = false,
   offset?: number,
   limit?: number,
-): string {
-  const { rendered, rawMessages } = loadAllMessages(sessionFile, true);
-  // Look up by `#N` index, not array position: skipped entries (system
-  // messages) keep their index but are absent from the arrays.
-  const pos = rendered.findIndex((r) => r.index === entryIndex);
-
-  if (pos < 0) {
-    return `Entry #${entryIndex} not found in session history.`;
-  }
-
-  const calls = findContentBearingCalls(rawMessages[pos]);
+): string | Iterable<string> {
+  if (!message) return `Entry #${entryIndex} not found in session history.`;
+  const calls = findContentBearingCalls(message);
 
   // Special case: #42:file keyword
   if (pathPattern === "file") {
@@ -255,7 +227,7 @@ export function expandEntryFile(
       return `No file content found in entry #${entryIndex}.`;
     }
     if (calls.length === 1) {
-      return formatToolCallContent(calls[0], entryIndex, {
+      return formatToolCallContent(calls[0], entryIndex, parts, {
         full,
         offset,
         limit,
@@ -285,5 +257,5 @@ ${items.join("\n")}
 Use #${entryIndex}:<more-specific-path> to drill into a specific file.`;
   }
 
-  return formatToolCallContent(matched[0], entryIndex, { full, offset, limit });
+  return formatToolCallContent(matched[0], entryIndex, parts, { full, offset, limit });
 }

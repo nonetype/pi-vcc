@@ -1,8 +1,10 @@
+import { constants } from "node:buffer";
 import type { Message, ToolCall } from "@earendil-works/pi-ai";
 import type { RenderedEntry } from "./render-entries";
 import { textOf, isContentBearing, extractToolCallText, extractToolCallArgsText, clip } from "./content";
 import { extractPaths } from "./tool-args";
 import { toolCallsOf } from "./nested-calls";
+import { filteredText, frequencies, inspectText, matchesParts, type TextParts } from "./search-text";
 
 export interface SearchHit extends RenderedEntry {
   /** Context snippet around the first matched term (only when query provided) */
@@ -96,30 +98,9 @@ const safeRegex = (pattern: string): RegExp => {
   }
 };
 
-/**
- * Wall-clock budget for one search. A normal query over 400 entries takes ~10ms,
- * so this only trips on pathological patterns that survive `hasNestedQuantifier`.
- * Aborting loudly beats returning a silently truncated match count.
- *
- * This is a per-entry checkpoint, not a hard per-call ceiling: JavaScript cannot
- * interrupt a running `RegExp.test`, so a single pathological entry still runs to
- * completion and the overshoot is caught on the next iteration. That bounds the
- * damage to one entry instead of the whole corpus, which is the point — the
- * unbounded case was N entries multiplied by the per-entry cost.
- */
+// Charge the backtracking guard to regex execution, not reading JSONL or
+// counting words. Plain keywords cannot cause pathological backtracking.
 const SEARCH_BUDGET_MS = 3000;
-
-const startBudget = (): (() => void) => {
-  const deadline = Date.now() + SEARCH_BUDGET_MS;
-  return () => {
-    if (Date.now() > deadline) {
-      throw new Error(
-        `Search aborted: query exceeded ${SEARCH_BUDGET_MS}ms. Use fewer or more specific words; ` +
-        "for a regex, avoid nested quantifiers such as (a+)+.",
-      );
-    }
-  };
-};
 
 /** Detect if the query looks like a single regex pattern (contains regex metacharacters). */
 const looksLikeRegex = (query: string): boolean =>
@@ -223,109 +204,22 @@ const filterStopwords = (terms: string[]): string[] => {
 const BM25_K = 1.2;
 const BM25_B = 0.75;
 
-/**
- * One query term, compiled once per search. Building the RegExp per term per
- * doc cost ~1M compilations on a 17k-message session and was most of the
- * search time.
- */
-interface Term {
-  term: string;
-  re: RegExp;      // safeRegex(term): case-insensitive, first match
-  global: RegExp;  // same source with "gi", for counting occurrences
+interface TermCounts {
+  dl: number;
+  /** Term index and frequency pairs, in query order. */
+  tf: number[];
 }
 
-const compileTerms = (terms: string[]): Term[] =>
-  terms.map((term) => {
-    const re = safeRegex(term);
-    return { term, re, global: new RegExp(re.source, "gi") };
-  });
-
-/** Count occurrences of a term in text. */
-const termFreq = (text: string, t: Term): number => {
-  const matches = text.match(t.global);
-  return matches ? matches.length : 0;
-};
-
-const wordCount = (doc: string): number => doc.split(/\s+/).length;
-
-/** A run of base64 characters this long can be encoded data (an image, a file). Shorter
- *  ones (keys, tokens) rarely hold a chance match: a 3-letter term hits about once per
- *  32k random chars. JSON, code and paths break a run with punctuation. */
-const BASE64_RUN = /[A-Za-z0-9+/=]{1000,}/g;
-
-/** Encoded data mixes digits and both cases (random base64: ~16% / 40% / 40%). Joined
- *  identifiers, hex and `=====` rules do not, and stay searchable. */
-const looksEncoded = (run: string): boolean => {
-  let digits = 0, upper = 0, lower = 0;
-  for (let i = 0; i < run.length; i++) {
-    const c = run.charCodeAt(i);
-    if (c >= 48 && c <= 57) digits++;
-    else if (c >= 65 && c <= 90) upper++;
-    else if (c >= 97 && c <= 122) lower++;
-  }
-  return digits >= run.length * 0.05 && upper >= run.length * 0.15 && lower >= run.length * 0.15;
-};
-
-/** An entry's text as search sees it: encoded data is dropped, as search engines drop
- *  overlong tokens. Terms match as substrings, so a short term would hit inside it
- *  hundreds of times, and it would count as one word of length. */
-const searchableText = (msg: Message | undefined, e: RenderedEntry): string =>
-  (msg ? fullText(msg) : e.summary).replace(BASE64_RUN, (run) => (looksEncoded(run) ? "…" : run));
-
-interface BM25Context {
-  n: number;         // total docs
-  avgDl: number;     // average doc length (words)
-  df: Map<string, number>; // term -> number of docs containing it
-  /** Per doc, the terms it contains: found once here, reused for matchCount and scoring. */
-  matched: Term[][];
-}
-
-/**
- * Precompute IDF and avgDl. Only the docs with `inStats` set count toward them:
- * extension messages are scored against the statistics of the counted entries,
- * so adding them to a session leaves the score of every other entry, and so
- * their order, exactly as it was.
- */
-const buildBM25Context = (docs: string[], docLens: number[], inStats: boolean[], terms: Term[], checkBudget: () => void): BM25Context => {
-  const df = new Map<string, number>();
-  const matched: Term[][] = [];
-  let n = 0;
-  let totalLen = 0;
-
-  for (let i = 0; i < docs.length; i++) {
-    checkBudget();
-    if (inStats[i]) { n++; totalLen += docLens[i]; }
-    const here: Term[] = [];
-    for (const t of terms) {
-      if (t.re.test(docs[i])) {
-        if (inStats[i]) df.set(t.term, (df.get(t.term) ?? 0) + 1);
-        here.push(t);
-      }
-    }
-    matched.push(here);
-  }
-
-  return { n, avgDl: totalLen / Math.max(n, 1), df, matched };
-};
-
-/** BM25 score for a single doc against query terms. */
-const bm25Score = (doc: string, dl: number, terms: Term[], ctx: BM25Context): number => {
+/** The order of summation matters, including repeated query terms. */
+function bm25Score(doc: TermCounts, idf: number[], avgDl: number): number {
   let score = 0;
-
-  for (const t of terms) {
-    const tf = termFreq(doc, t);
-    if (tf === 0) continue;
-
-    const docFreq = ctx.df.get(t.term) ?? 0;
-    // IDF: log((N - df + 0.5) / (df + 0.5) + 1)
-    const idf = Math.log((ctx.n - docFreq + 0.5) / (docFreq + 0.5) + 1);
-    // TF saturation with length normalization
-    const tfNorm = (tf * (BM25_K + 1)) / (tf + BM25_K * (1 - BM25_B + BM25_B * dl / ctx.avgDl));
-    score += idf * tfNorm;
+  for (let i = 0; i < doc.tf.length; i += 2) {
+    const tf = doc.tf[i + 1];
+    const tfNorm = (tf * (BM25_K + 1)) / (tf + BM25_K * (1 - BM25_B + BM25_B * doc.dl / avgDl));
+    score += idf[doc.tf[i]] * tfNorm;
   }
-
   return score;
-};
+}
 
 /** Longest snippet line: a longer one is cut to a window around the match, or to its start. */
 const SNIPPET_LINE_CHARS = 300;
@@ -337,31 +231,66 @@ const clipLine = (line: string, at: number): string => {
   return `${start > 0 ? "…" : ""}${line.slice(start, end)}${end < line.length ? "…" : ""}`;
 };
 
-/** Line-based snippet: ±contextLines around first regex match. */
-const lineSnippet = (text: string, regex: RegExp, contextLines = 2): string | undefined => {
-  const lines = text.split("\n");
-  let matchIdx = -1;
-  let matchAt = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const at = lines[i].search(regex);
-    if (at >= 0) {
-      matchIdx = i;
-      matchAt = at;
-      break;
+/** Keep two lines on either side and a bounded window of the current line.
+ * Only literal terms use multiple chunks. Their longest width bounds overlap. */
+function lineSnippet(chunks: Iterable<string>, regex: RegExp, width: number): string | undefined {
+  const lines: string[] = [];
+  let line = 0;
+  let found = -1;
+  let head = "";
+  let tail = "";
+  let hit = "";
+  let at = 0;
+  let omitted = false;
+  const window = SNIPPET_LINE_CHARS + width;
+  const lookahead = Math.max(SNIPPET_LINE_CHARS + 1, width);
+  function append(piece: string) {
+    if (head.length <= SNIPPET_LINE_CHARS) head += piece.slice(0, SNIPPET_LINE_CHARS + 1 - head.length);
+    if (found < 0) {
+      const text = tail + piece;
+      const index = text.search(regex);
+      if (index >= 0) {
+        found = line;
+        at = index;
+        hit = text.slice(0, index + lookahead);
+      } else if (text.length > window) {
+        tail = text.slice(-window);
+        omitted = true;
+      } else tail = text;
+    } else if (found === line && hit.length < at + lookahead) {
+      const unfinished = hit.length < at + width;
+      hit += piece.slice(0, at + lookahead - hit.length);
+      // A longer term starting earlier may finish in this piece.
+      if (unfinished) at = hit.search(regex);
     }
   }
-  if (matchIdx === -1) return undefined;
-
-  const start = Math.max(0, matchIdx - contextLines);
-  const end = Math.min(lines.length, matchIdx + contextLines + 1);
-  const slice = lines.slice(start, end).map((line, i) => clipLine(line, start + i === matchIdx ? matchAt : 0));
-
-  const parts: string[] = [];
-  if (start > 0) parts.push(`...(${start} lines above)`);
-  parts.push(...slice);
-  if (end < lines.length) parts.push(`...(${lines.length - end} lines below)`);
-  return parts.join("\n");
-};
+  function finish() {
+    if (found === line) {
+      const clipped = clipLine(hit, at);
+      lines.push(omitted && hit.length <= SNIPPET_LINE_CHARS ? "…" + clipped : clipped);
+    } else if (found < 0 || line <= found + 2) {
+      lines.push(clipLine(head, 0));
+      if (found < 0 && lines.length > 2) lines.shift();
+    }
+    head = tail = "";
+    omitted = false;
+    line++;
+  }
+  for (const s of chunks) {
+    let start = 0;
+    for (let i = s.indexOf("\n"); i !== -1; i = s.indexOf("\n", start)) {
+      if (found < 0 || line <= found + 2) append(s.slice(start, i));
+      finish();
+      start = i + 1;
+    }
+    if (found < 0 || line <= found + 2) append(s.slice(start));
+  }
+  finish();
+  if (found < 0) return undefined;
+  if (found > 2) lines.unshift(`...(${found - 2} lines above)`);
+  if (line > found + 3) lines.push(`...(${line - found - 3} lines below)`);
+  return lines.join("\n");
+}
 
 /**
  * Aggregate character budget for ALL toolCall arguments appended to one
@@ -393,7 +322,7 @@ const RECALL_TOOL_NAME = "vcc_recall";
 /** Text of every toolCall's arguments in a message's content, for search —
  *  bounded once, in aggregate, by TOOL_ARGS_BUDGET. Excludes the recall
  *  tool's own arguments (see RECALL_TOOL_NAME). */
-const toolCallArgsText = (content: Message["content"]): string => {
+const toolCallArgsText = (content: Message["content"], parts: TextParts): string => {
   if (!content || typeof content === "string") return "";
   const raw = (content as { type: string }[])
     .filter((part): part is ToolCall => part.type === "toolCall")
@@ -401,7 +330,12 @@ const toolCallArgsText = (content: Message["content"]): string => {
     .map((part) => extractToolCallArgsText(part.arguments))
     .filter(Boolean)
     .join("\n");
-  return clip(raw, TOOL_ARGS_BUDGET);
+  let prefix = "";
+  for (const chunk of parts(raw)) {
+    prefix += chunk.slice(0, TOOL_ARGS_BUDGET + 1 - prefix.length);
+    if (prefix.length > TOOL_ARGS_BUDGET) break;
+  }
+  return clip(prefix, TOOL_ARGS_BUDGET);
 };
 
 /**
@@ -418,7 +352,7 @@ const toolCallArgsText = (content: Message["content"]): string => {
  * the message/entry directly, not through this function, so the toolResult
  * is still fully visible there.
  */
-const fullText = (msg: Message): string => {
+const fullText = (msg: Message, parts: TextParts): string => {
   if ((msg as any).role === "bashExecution") {
     return `${(msg as any).command ?? ""} ${(msg as any).output ?? ""}`;
   }
@@ -426,7 +360,7 @@ const fullText = (msg: Message): string => {
     return "";
   }
   const text = textOf(msg.content);
-  const argsText = toolCallArgsText(msg.content);
+  const argsText = toolCallArgsText(msg.content, parts);
   return argsText ? `${text}\n${argsText}` : text;
 };
 
@@ -465,26 +399,25 @@ export function getFileIndicators(msg: Message): { toolName: string; path: strin
  * Ported from pi-blackhole (https://github.com/k0valik/pi-blackhole, MIT) by
  * k0valik — a pi-vcc derivative.
  */
-export function getTouchedFiles(
-  messages: Message[],
-  rendered: RenderedEntry[],
-): TouchedFile[] {
-  const map = new Map<string, TouchedFile>();
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    const indicators = getFileIndicators(msg);
-    for (const fm of indicators) {
-      const index = rendered[i]?.index ?? i;
-      if (!map.has(fm.path)) {
-        map.set(fm.path, { path: fm.path, entries: [] });
+export function addTouches(map: Map<string, TouchedFile>, msg: Message, index: number) {
+  for (const call of toolCallsOf(msg)) {
+    const args = call.arguments;
+    const drillable = isContentBearing(args);
+    if (!drillable && !(typeof args.code === "string" && Array.isArray(args.paths))) continue;
+    for (const path of extractPaths(args)) {
+      let file = map.get(path);
+      if (!file) {
+        file = { path, entries: [] };
+        map.set(path, file);
       }
-      (map.get(fm.path) as TouchedFile).entries.push({
-        index,
-        toolName: fm.toolName,
-        ...(!fm.drillable && { drillable: false as const }),
-      });
+      file.entries.push({ index, toolName: call.name, ...(!drillable && { drillable: false as const }) });
     }
   }
+}
+
+export function getTouchedFiles(messages: Message[], rendered: RenderedEntry[]): TouchedFile[] {
+  const map = new Map<string, TouchedFile>();
+  messages.forEach((msg, i) => addTouches(map, msg, rendered[i]?.index ?? i));
   return Array.from(map.values());
 }
 
@@ -573,43 +506,158 @@ export interface SearchTuning {
   cap?: number;
 }
 
-/** Drop scored hits below `floor` of the top score. The top hit's own score
- *  always passes (score >= score * floor for floor <= 1), so this can never
- *  turn a non-empty `scored` into an empty result. */
-const applyRelativeFloor = (
-  scored: Array<{ hit: SearchHit; score: number }>,
-  floor: number,
-): Array<{ hit: SearchHit; score: number }> => {
-  if (scored.length === 0) return scored;
-  const topScore = scored[0].score;
-  if (topScore <= 0) return scored;
-  return scored.filter((s) => s.score >= topScore * floor);
-};
+type SearchFields = Pick<RenderedEntry, "role" | "files" | "attached" | "summary">;
 
-/**
- * Bound `hits` to `cap` entries, reporting the pre-cap count so callers can
- * signal truncation honestly instead of understating "total matches".
- *
- * Order preserved, never re-sorted: for the BM25 path that's already
- * highest-score-first, so `slice(0, cap)` keeps the top `cap` hits. For the
- * regex path there is no score — hits are collected in entry/chronological
- * iteration order, so `slice(0, cap)` keeps the OLDEST `cap` matches, not
- * the most recent or most relevant ones. That is an explicit, documented
- * preservation choice for this change, not a new selection/ranking policy —
- * changing which matches a truncated regex search keeps (e.g. newest-first)
- * is a separate decision, out of scope here.
- */
-const capHits = (hits: SearchHit[], cap: number): SearchResult => {
-  const totalBeforeCap = hits.length;
-  const capped = totalBeforeCap > cap ? hits.slice(0, cap) : hits;
-  return { hits: capped, totalBeforeCap, truncated: capped.length < totalBeforeCap };
-};
+interface Candidate<T> {
+  ref: T;
+  inStats: boolean;
+  regexHit?: boolean;
+  encoded?: number[];
+  counts?: TermCounts;
+}
 
-/**
- * Full search with truncation metadata. `searchEntries` below is a thin
- * `.hits`-only wrapper kept for existing call sites; use this directly when
- * a caller (the recall tool) needs to report a capped result set honestly.
- */
+function* wrap(prefix: string, body: Iterable<string>, suffix: string) {
+  yield prefix;
+  yield* body;
+  yield suffix;
+}
+
+/** JS regexes (including backreferences and lookarounds) require one exact
+ * string. Never give the engine independent chunks and miss cross-chunk hits. */
+function regexInput(chunks: Iterable<string>, replay: () => Iterable<string>): string {
+  if (Array.isArray(chunks) && chunks.length === 1) return chunks[0];
+  // RegExp.input can retain the previous subject while V8 flattens the next.
+  // Size one external buffer instead of accumulating JS strings and joining.
+  let length = 0;
+  let wide = false;
+  for (const chunk of chunks) {
+    length += chunk.length;
+    if (length > constants.MAX_STRING_LENGTH) {
+      throw new RangeError("This entry exceeds the JavaScript regex string limit. Use plain keywords.");
+    }
+    wide ||= /[^\x00-\xff]/.test(chunk);
+  }
+  const encoding = wide ? "utf16le" : "latin1";
+  const buffer = Buffer.allocUnsafe(length * (wide ? 2 : 1));
+  let offset = 0;
+  for (const chunk of replay()) offset += buffer.write(chunk, offset, encoding);
+  if (offset !== buffer.length) throw new Error("Session changed during regex search");
+  return buffer.toString(encoding);
+}
+
+export function createSearch<T>(
+  query: string,
+  load: (ref: T, display?: boolean) => { entry: RenderedEntry; msg?: Message },
+  parts: TextParts = (s) => [s],
+  tuning?: SearchTuning,
+) {
+  const raw = query.trim();
+  const regex = looksLikeRegex(raw) ? safeRegex(raw) : undefined;
+  const terms = filterStopwords(queryTerms(raw));
+  const global = terms.map((term) => new RegExp(safeRegex(term).source, "gi"));
+  // Without anchors, escapes, groups or repetition, the pattern length is
+  // an upper bound. This includes file names with dots and prose ending in '?'.
+  const whole = regex && /[\\^$()*+{}]/.test(raw);
+  const widths = terms.map((term) => whole ? 0 : term.length);
+  const multi = new Set(terms.map((t) => t.toLowerCase())).size >= 2;
+  const cap = tuning?.cap ?? SEARCH_RESULT_CAP;
+  const floor = tuning?.relativeFloor ?? BM25_RELATIVE_FLOOR;
+  const rows: Candidate<T>[] = [];
+  let regexMs = 0;
+  function collect(row: Candidate<T>, entry: SearchFields, msg: Message | undefined, pattern: boolean) {
+    row.inStats = !entry.attached;
+    const text = msg ? fullText(msg, parts) : entry.summary;
+    const prefix = entry.role + " ";
+    const suffix = " " + (entry.files?.join(" ") ?? "");
+    const { length, encoded } = inspectText(prefix, text, suffix, parts);
+    if (encoded.length) row.encoded = encoded;
+    const body = encoded.length ? filteredText(text, parts, encoded) : parts(text);
+    const hay = Array.isArray(body) && body.length === 1 ? [prefix + text + suffix] : wrap(prefix, body, suffix);
+    const input = whole ? regexInput(hay, () => wrap(prefix, filteredText(text, parts, encoded), suffix)) : undefined;
+    const start = regex ? performance.now() : 0;
+    if (pattern && regex) {
+      row.regexHit = input === undefined ? matchesParts(hay, regex, raw.length) : regex.test(input);
+    } else {
+      const counts = frequencies(input === undefined ? hay : [input], global, widths, !!regex);
+      const tf = [];
+      for (let i = 0; i < counts.length; i++) if (counts[i]) tf.push(i, counts[i]);
+      row.counts = { dl: length, tf };
+    }
+    if (regex) {
+      regexMs += performance.now() - start;
+      if (regexMs > SEARCH_BUDGET_MS) {
+        throw new Error(`Search aborted: query exceeded ${SEARCH_BUDGET_MS}ms. Use fewer or more specific words; ` +
+          "for a regex, avoid nested quantifiers such as (a+)+.");
+      }
+    }
+  }
+
+  function add(ref: T, entry?: SearchFields, msg?: Message) {
+    const row = { ref, inStats: true };
+    if (entry) collect(row, entry, msg, true);
+    rows.push(row);
+  }
+
+  function rank(include: (ref: T) => boolean = () => true) {
+    const selected = rows.filter((row) => include(row.ref));
+    const matches: Candidate<T>[] = [];
+    if (regex) {
+      for (const row of selected) {
+        if (row.regexHit === undefined) {
+          const { entry, msg } = load(row.ref);
+          collect(row, entry, msg, true);
+        }
+        if (row.regexHit) matches.push(row);
+      }
+    }
+    const pattern = matches.length > 0;
+    if (!pattern) {
+      const df = new Map<string, number>();
+      let n = 0, total = 0;
+      for (const row of selected) {
+        if (!row.counts) {
+          const { entry, msg } = load(row.ref);
+          collect(row, entry, msg, false);
+        }
+        const doc = row.counts!;
+        if (doc.tf.length) matches.push(row);
+        if (!row.inStats) continue;
+        n++;
+        total += doc.dl;
+        for (let i = 0; i < doc.tf.length; i += 2) {
+          const term = terms[doc.tf[i]];
+          df.set(term, (df.get(term) ?? 0) + 1);
+        }
+      }
+      const avgDl = total / Math.max(n, 1);
+      const idf = terms.map((term) => {
+        const freq = df.get(term) ?? 0;
+        return Math.log((n - freq + 0.5) / (freq + 0.5) + 1);
+      });
+      const scored = matches.map((row) => ({ row, score: bm25Score(row.counts!, idf, avgDl) }));
+      scored.sort((a, b) => b.score - a.score);
+      const top = scored[0]?.score;
+      matches.length = 0;
+      for (const { row, score } of scored) {
+        if (!multi || top <= 0 || score >= top * floor) matches.push(row);
+      }
+    }
+    const totalBeforeCap = matches.length;
+    const hits = matches.slice(0, cap);
+    const snip = pattern ? regex! : snippetRegex(terms);
+    function display(row: Candidate<T>): SearchHit {
+      const { entry, msg } = load(row.ref, true);
+      const text = msg ? fullText(msg, parts) : entry.summary;
+      const body = row.encoded ? filteredText(text, parts, row.encoded) : parts(text);
+      const chunks = whole ? [regexInput(body, () => filteredText(text, parts, row.encoded ?? []))] : body;
+      const snippet = lineSnippet(chunks, snip, pattern ? raw.length : Math.max(...widths));
+      return { ...entry, snippet, matchCount: pattern ? 1 : row.counts!.tf.length / 2 };
+    }
+    return { hits, totalBeforeCap, truncated: hits.length < totalBeforeCap, display };
+  }
+  return { add, rank, isPattern: !!regex };
+}
+
 export const searchEntriesDetailed = (
   entries: RenderedEntry[],
   messages: Message[],
@@ -617,91 +665,10 @@ export const searchEntriesDetailed = (
   tuning?: SearchTuning,
 ): SearchResult => {
   if (!query?.trim()) return { hits: entries, totalBeforeCap: entries.length, truncated: false };
-
-  const relativeFloor = tuning?.relativeFloor ?? BM25_RELATIVE_FLOOR;
-  const cap = tuning?.cap ?? SEARCH_RESULT_CAP;
-  const rawQuery = query.trim();
-  const checkBudget = startBudget();
-
-  // If the query looks like a single regex pattern (contains metacharacters),
-  // treat the whole thing as one pattern — don't split into terms.
-  //
-  // The detection is deliberately loose, so ordinary prose trips it: a trailing
-  // "?" or "." turns the whole sentence into one pattern that must match
-  // verbatim. On real sessions that path returned nothing 47.5% of the time
-  // versus 1.1% for term search. Mode detection must never silently lose
-  // results, so an empty regex result falls through to term search below.
-  //
-  // No relative-floor filtering here: regex matches are boolean (matched or
-  // not), there's no score to be relative to. Only the hard cap applies.
-  if (looksLikeRegex(rawQuery)) {
-    const regex = safeRegex(rawQuery);
-    const hits: SearchHit[] = [];
-    for (let i = 0; i < entries.length; i++) {
-      checkBudget();
-      const e = entries[i];
-      const msg = messages[i];
-      const text = searchableText(msg, e);
-      const filePart = e.files?.join(" ") ?? "";
-      const hay = `${e.role} ${text} ${filePart}`;
-      if (regex.test(hay)) {
-        const snip = lineSnippet(text, regex);
-        hits.push({ ...e, snippet: snip, matchCount: 1 });
-      }
-    }
-    if (hits.length > 0) return capHits(hits, cap);
-  }
-
-  // Natural language / multi-word query: BM25 scoring
-  const rawTerms = queryTerms(rawQuery);
-  const terms = filterStopwords(rawTerms);
-  const snipRe = snippetRegex(terms);
-
-  // Build all docs for BM25 context
-  const docs: string[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    const msg = messages[i];
-    const text = searchableText(msg, e);
-    const filePart = e.files?.join(" ") ?? "";
-    docs.push(`${e.role} ${text} ${filePart}`);
-  }
-
-  const compiled = compileTerms(terms);
-  const docLens = docs.map(wordCount);
-  const ctx = buildBM25Context(docs, docLens, entries.map((e) => !e.attached), compiled, checkBudget);
-
-  const scored: Array<{ hit: SearchHit; score: number }> = [];
-  for (let i = 0; i < entries.length; i++) {
-    checkBudget();
-    const e = entries[i];
-    const hay = docs[i];
-    const here = ctx.matched[i];
-    const mc = here.length;
-    if (mc === 0) continue;
-    // Terms absent from the doc add 0, so scoring only the matched ones gives the same sum in the same order.
-    const score = bm25Score(hay, docLens[i], here, ctx);
-    const text = searchableText(messages[i], e);
-    const snip = lineSnippet(text, snipRe);
-    scored.push({
-      hit: { ...e, snippet: snip, matchCount: mc },
-      score,
-    });
-  }
-
-  // Sort by BM25 score desc, then drop the noisy long tail relative to the
-  // top score (multi-term queries only — see BM25_RELATIVE_FLOOR), then
-  // apply the hard cap.
-  scored.sort((a, b) => b.score - a.score);
-  // Gate on DISTINCT normalized terms, not raw term count: "auth auth" or
-  // "Auth AUTH" is semantically a single-term query and must bypass the
-  // floor like any other single term — repeating/casing a word doesn't turn
-  // it into the multi-term OR-tail noise this floor targets. This is a
-  // gate-only normalization; it does not change `terms` itself or the BM25
-  // scoring above, which already matches case-insensitively.
-  const effectiveTermCount = new Set(terms.map((t) => t.toLowerCase())).size;
-  const floored = effectiveTermCount >= 2 ? applyRelativeFloor(scored, relativeFloor) : scored;
-  return capHits(floored.map((s) => s.hit), cap);
+  const search = createSearch<number>(query, (i) => ({ entry: entries[i], msg: messages[i] }), undefined, tuning);
+  for (let i = 0; i < entries.length; i++) search.add(i, entries[i], messages[i]);
+  const { hits, totalBeforeCap, truncated, display } = search.rank();
+  return { hits: hits.map(display), totalBeforeCap, truncated };
 };
 
 export const searchEntries = (

@@ -30,6 +30,7 @@ const docs = [
 const queries = [
   "packet", "packet checksum", "캐시무효화 cache", "Packet packet",
   "packet.*record", "^user ", "Which packet record?", "no_such_token",
+  "packet packet cache", "(?=packet)", "checksum|refill", "cache.*없는키", "[", "packet [", "캐시 만료", "the", "record$", "a?", "packet checksum cache",
 ];
 
 const writes = Array.from({ length: 6 }, (_, i) => call(`write-${i}`, "write", {
@@ -64,6 +65,11 @@ const toolCases: Record<string, unknown>[] = [
   { query: "liveonly" },
   { query: "hiddenonly", scope: "all" },
   { query: "attachmentonly" },
+  { query: "attachmentonly checksum" },
+  { query: "branchonly|liveonly" },
+  { query: "^user .*branchonly", scope: "all" },
+  { query: "packet|liveonly", page: 10 },
+  { expand: [firstWrite, firstWrite, 1] },
   { expand: [offPathIndex, firstWrite + writes.length - 1] },
   { expand: [offPathIndex + 1] },
   { range: [0, offPathIndex], page: 1 },
@@ -73,6 +79,9 @@ const toolCases: Record<string, unknown>[] = [
   { mode: "touched", page: 2 },
   { query: `#${firstWrite}:file-0.ts` },
   { query: `#${firstWrite}:file-0.ts:full` },
+  { query: `#${firstWrite}:file-0.ts:29:3` },
+  { query: `#${firstWrite}:file-0.ts:33:3` },
+  { query: `#${firstWrite}:file-0.ts:39:3` },
   {},
 ];
 

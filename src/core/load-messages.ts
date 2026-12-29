@@ -1,81 +1,82 @@
 import type { Message } from "@earendil-works/pi-ai";
 import { extensionMessage, renderExtensionMessage, renderMessage, type RenderedEntry } from "./render-entries";
-import { forEachJsonlLine } from "./jsonl";
+import { withSessionFile, type RecordLocation, type SessionFile } from "./jsonl";
 import { createGlobalIndexBuilder, isExtensionMessageEntry, isHiddenFromRecall } from "./global-indices";
+import { textOf } from "./content";
 
-export interface LoadedMessages {
-  rendered: RenderedEntry[];
-  rawMessages: Message[];
+export interface MessageRef {
+  at: RecordLocation;
+  index: number;
+  attached: boolean;
+  onPath: boolean;
+  role: string;
+  toolCallId?: string;
 }
 
-/**
- * Load extension messages too, each under the `#N` of the entry it came after
- * (or of the first entry after it, when nothing shown comes before).
- */
-export interface ExtensionMessageOptions {
-  /** `customType` values to leave out (the `skipCustomTypes` setting). */
-  skipTypes: readonly string[];
+export const readMessage = (file: SessionFile, ref: MessageRef): Message => {
+  const entry = file.read(ref.at);
+  return ref.attached ? extensionMessage(entry) : entry.message;
+};
+
+export const render = (ref: MessageRef, msg: Message, full = false): RenderedEntry => {
+  if (!ref.attached) return renderMessage(msg, ref.index, full);
+  const entry = renderExtensionMessage(msg, ref.index, full);
+  if (!entry) throw new Error("Empty attached message");
+  return entry;
+};
+
+export function scanMessages(
+  file: SessionFile,
+  lineage: Set<string> | undefined,
+  skipTypes: readonly string[] | undefined,
+  visit: (ref: MessageRef, msg: Message) => void,
+) {
+  const places = createGlobalIndexBuilder();
+  const waiting = new Map<string, RecordLocation>();
+  const attached = (entry: any, at: RecordLocation, index: number) => {
+    const msg = extensionMessage(entry);
+    let visible = false;
+    for (const part of file.parts(textOf(msg.content))) {
+      if (part.trim()) { visible = true; break; }
+    }
+    if (!visible) return;
+    visit({ at, index, attached: true, onPath: !lineage || lineage.has(entry.id), role: "custom" }, msg);
+  };
+  file.scan((entry, at) => {
+    const place = places.add(entry);
+    if (place.index === undefined) {
+      if (!skipTypes || !isExtensionMessageEntry(entry) || skipTypes.includes(entry.customType)) return;
+      if (place.after !== undefined) attached(entry, at, place.after);
+      else if (typeof entry.id === "string") waiting.set(entry.id, at);
+      return;
+    }
+    for (const id of place.before ?? []) {
+      const held = waiting.get(id);
+      if (!held) continue;
+      waiting.delete(id);
+      attached(file.read(held), held, place.index);
+    }
+    const msg = entry.message;
+    if (isHiddenFromRecall(msg)) return;
+    visit({
+      at, index: place.index, attached: false, onPath: !lineage || lineage.has(entry.id),
+      role: msg.role, toolCallId: msg.toolCallId,
+    }, msg);
+  });
 }
 
 export const loadAllMessages = (
   sessionFile: string,
   full: boolean,
   allowedEntryIds?: Set<string>,
-  extensionMessages?: ExtensionMessageOptions,
-): LoadedMessages => {
+  extensionMessages?: { skipTypes: readonly string[] },
+) => withSessionFile(sessionFile, (file) => {
   const rendered: RenderedEntry[] = [];
   const rawMessages: Message[] = [];
-  // Counting rule shared with src/core/global-indices.ts — both index
-  // spaces must agree by construction.
-  const places = createGlobalIndexBuilder();
-  // Extension messages with no shown entry before them, by id, until the
-  // first shown entry after them is read.
-  const waiting = new Map<string, any>();
-
-  const pushExtensionMessage = (entry: any, index: number) => {
-    const shown = renderExtensionMessage(entry, index, full);
-    if (!shown) return;
-    rendered.push(shown);
-    rawMessages.push(extensionMessage(entry));
-  };
-
-  const processLine = (line: Buffer) => {
-    if (line.length === 0) return;
-    let entry: any;
-    try { entry = JSON.parse(line.toString("utf8")); } catch { return; }
-    const place = places.add(entry);
-    const onPath = !allowedEntryIds || allowedEntryIds.has(entry.id);
-
-    if (place.index === undefined) {
-      if (!extensionMessages || !onPath) return;
-      if (!isExtensionMessageEntry(entry) || extensionMessages.skipTypes.includes(entry.customType)) return;
-      if (place.after !== undefined) pushExtensionMessage(entry, place.after);
-      else if (typeof entry.id === "string") waiting.set(entry.id, entry);
-      return;
-    }
-
-    // In reading order: they come before the entry they are reached through,
-    // also when that entry is on another branch and is not shown here.
-    for (const id of place.before ?? []) {
-      const held = waiting.get(id);
-      if (!held) continue;
-      waiting.delete(id);
-      pushExtensionMessage(held, place.index);
-    }
-
-    // A hidden entry still occupies a `#N` index (shared counting rule), but
-    // recall never renders or searches it.
-    if (onPath && !isHiddenFromRecall(entry.message)) {
-      rendered.push(renderMessage(entry.message, place.index, full));
-      rawMessages.push(entry.message);
-    }
-  };
-
-  // Streamed via forEachJsonlLine: large sessions can exceed V8's maximum
-  // string length before parsing even starts. A missing file yields an empty
-  // result — Pi does not create a new session's JSONL until its first
-  // persisted entry.
-  forEachJsonlLine(sessionFile, processLine);
-
+  scanMessages(file, allowedEntryIds, extensionMessages?.skipTypes, (ref, msg) => {
+    if (!ref.onPath) return;
+    rendered.push(render(ref, msg, full));
+    rawMessages.push(msg);
+  });
   return { rendered, rawMessages };
-};
+}, true);

@@ -1,7 +1,9 @@
-import { loadAllMessages, type LoadedMessages } from "./load-messages";
-import { searchEntriesDetailed, getTouchedFiles, type SearchHit } from "./search-entries";
-import { formatRecallOutput, formatTouchedOutput, TOUCHED_PAGE_SIZE } from "./format-recall";
-import { getActiveLineageEntryIds, type LineageSessionManagerLike } from "./lineage";
+import { readMessage, render, scanMessages, type MessageRef } from "./load-messages";
+import { withSessionFile, type SessionFile } from "./jsonl";
+import { searchFields } from "./render-entries";
+import { createSearch, addTouches, type TouchedFile } from "./search-entries";
+import { formatRecallEntry, formatRecallOutput, formatTouchedOutput, TOUCHED_PAGE_SIZE } from "./format-recall";
+import { activeLineage, type LineageEntryLike, type LineageSessionManagerLike } from "./lineage";
 import { expandEntryFile } from "./drill-down";
 import type { RecallScope } from "./recall-scope";
 import type { RecallRequest } from "./recall-request";
@@ -11,82 +13,29 @@ export const SEARCH_PAGE_SIZE = 5;
 export const RANGE_PAGE_SIZE = 20;
 export const RECENT_COUNT = 25;
 
-/**
- * The session as one recall call sees it. Scope is applied here, once, and
- * every action reads through it. Loads are cached per call.
- */
 export interface RecallView {
   sessionFile: string;
   scope: RecallScope;
-  load(full: boolean): LoadedMessages;
-  /** The same session with scope:'all' (itself when already 'all'). */
-  widen(): RecallView;
-  /**
-   * #N of the turn in progress on the active path (its last user message and
-   * everything after it), all in the agent's context. Empty when there is no
-   * turn in progress or the context was compacted inside it.
-   */
-  currentTurn(): Set<number>;
+  sessionManager: LineageSessionManagerLike;
+  skipCustomTypes: readonly string[];
 }
 
-/**
- * `skipCustomTypes` is the setting of that name: extension messages of those
- * types are left out of recall, as they are left out of summaries.
- */
 export const openRecallView = (
   sessionFile: string,
   scope: RecallScope,
   sessionManager: LineageSessionManagerLike,
   skipCustomTypes: readonly string[] = [],
-): RecallView => {
-  const lineageEntryIds = scope === "lineage" ? getActiveLineageEntryIds(sessionManager) : undefined;
-  const cache = new Map<boolean, LoadedMessages>();
-  let wide: RecallView | undefined;
-  let turn: Set<number> | undefined;
-  const view: RecallView = {
-    sessionFile,
-    scope,
-    load(full) {
-      let loaded = cache.get(full);
-      if (!loaded) {
-        loaded = loadAllMessages(sessionFile, full, lineageEntryIds, { skipTypes: skipCustomTypes });
-        cache.set(full, loaded);
-      }
-      return loaded;
-    },
-    widen() {
-      if (scope === "all") return view;
-      return (wide ??= openRecallView(sessionFile, "all", sessionManager, skipCustomTypes));
-    },
-    currentTurn() {
-      return (turn ??= findCurrentTurn(sessionFile, sessionManager));
-    },
-  };
-  return view;
-};
+): RecallView => ({ sessionFile, scope, sessionManager, skipCustomTypes });
 
-/**
- * Walk the active path back to the last user message. The tool runs from an
- * agent message pi has already written, so a turn is in progress only when
- * something follows that user message; a compaction in between means the
- * start of the turn may have left the context.
- */
-const findCurrentTurn = (sessionFile: string, sessionManager: LineageSessionManagerLike): Set<number> => {
-  const none = new Set<number>();
-  let branch: any[] = [];
-  try { branch = sessionManager.getBranch() ?? []; } catch { return none; }
+function canExcludeTurn(branch: LineageEntryLike[] | undefined): boolean {
+  if (!branch) return false;
   for (let i = branch.length - 1; i >= 0; i--) {
     const e = branch[i];
-    if (e?.type === "compaction") return none;
+    if (e?.type === "compaction") return false;
     if (e?.type === "message" && e.message?.role === "user") break;
   }
-  const { rendered } = loadAllMessages(sessionFile, false, getActiveLineageEntryIds(sessionManager));
-  for (let i = rendered.length - 1; i >= 0; i--) {
-    if (rendered[i].role !== "user") continue;
-    return i < rendered.length - 1 ? new Set(rendered.slice(i).map((m) => m.index)) : none;
-  }
-  return none;
-};
+  return true;
+}
 
 /**
  * When the current conversation path has nothing for a query, range or
@@ -114,7 +63,6 @@ export interface RecallPagingHints {
   skipCurrentTurn?: boolean;
 }
 
-
 const IGNORED_REASON: Record<RecallRequest["action"]["kind"], string> = {
   drill: "a #N:path query runs alone",
   touched: "mode:'touched' runs alone",
@@ -135,51 +83,80 @@ export const ignoredNote = (request: RecallRequest): string =>
  *  50 KB: one long entry (a base64 image on one line) must not flood the context. */
 export const RECALL_OUTPUT_BYTES = 50 * 1024;
 
-const capOutput = (text: string): string => {
-  const bytes = Buffer.byteLength(text, "utf8");
+type Output = string | Iterable<string>;
+
+function* withNote(note: string, output: Output) {
+  yield note;
+  if (typeof output === "string") yield output;
+  else yield* output;
+}
+
+function capOutput(file: SessionFile, output: Iterable<string>): string {
+  let bytes = 0;
+  let text = "";
+  for (const part of output) {
+    for (const chunk of file.parts(part)) {
+      bytes += Buffer.byteLength(chunk, "utf8");
+      if (text.length <= RECALL_OUTPUT_BYTES) text += chunk.slice(0, RECALL_OUTPUT_BYTES + 1 - text.length);
+    }
+  }
   if (bytes <= RECALL_OUTPUT_BYTES) return text;
-  // encodeInto stops before a character that does not fit, so none is split.
   const { read, written } = new TextEncoder().encodeInto(text, new Uint8Array(RECALL_OUTPUT_BYTES));
   return `Warning: output clipped at ${written} of ${bytes} bytes (one recall result is capped at 50 KB). ` +
     `Ask for less at once: fewer expand indices, a narrower query, or a line range for file content ('#N:path:offset:limit').\n\n` +
     `${text.slice(0, read)}\n...[clipped at 50 KB]`;
-};
+}
 
 export const runRecall = (request: RecallRequest, view: RecallView, hints: RecallPagingHints): string =>
-  capOutput(ignoredNote(request) + runAction(request, view, hints));
+  withSessionFile(view.sessionFile, (file) =>
+    capOutput(file, withNote(ignoredNote(request), runAction(request, view, hints, file))));
 
-const runAction = (request: RecallRequest, view: RecallView, hints: RecallPagingHints): string => {
+type Scan = (visit: (ref: MessageRef, msg: Message) => void) => void;
+
+function runAction(request: RecallRequest, view: RecallView, hints: RecallPagingHints, file: SessionFile): Output {
   const { action } = request;
   const scopeAll = view.scope === "all";
+  const skipTurn = action.kind === "search" && hints.skipCurrentTurn;
+  const lineage = !scopeAll || skipTurn ? activeLineage(view.sessionManager) : undefined;
+  const excludeTurn = skipTurn && canExcludeTurn(lineage?.branch);
+  const scan: Scan = (visit) => scanMessages(file, lineage?.ids, view.skipCustomTypes, visit);
 
   switch (action.kind) {
     case "drill": {
-      // expandEntryFile loads unfiltered so #N stays aligned with the global
-      // message index; scope only decides whether the entry is off-path.
       const t = action.target;
-      const offPath = !scopeAll && !view.load(false).rendered.some((m) => m.index === t.index);
-      return (offPath ? OFF_PATH_NOTE : "") +
-        expandEntryFile(view.sessionFile, t.index, t.pathPattern, t.full, t.offset, t.limit);
+      let target: Message | undefined;
+      let onPath = false;
+      scan((ref, msg) => {
+        if (ref.index !== t.index) return;
+        if (ref.onPath) onPath = true;
+        if (!ref.attached) target = msg;
+      });
+      return withNote(onPath || scopeAll ? "" : OFF_PATH_NOTE,
+        expandEntryFile(target, file.parts, t.index, t.pathPattern, t.full, t.offset, t.limit));
     }
-
-    case "touched":
-      return runTouched(action.page, view);
-
+    case "touched": {
+      const files = new Map<string, TouchedFile>();
+      scan((ref, msg) => { if (ref.onPath) addTouches(files, msg, ref.index); });
+      return runTouched(action.page, Array.from(files.values()));
+    }
     case "expand":
-      return runExpand(action.indices, view);
-
+      return runExpand(action.indices, file, scan, scopeAll);
     case "range":
-      return runRange(action.range, action.page, view);
-
+      return runRange(action.range, action.page, file, scan, scopeAll);
     case "search":
-      return runSearch(action.query, action.page, view, hints, hints.skipCurrentTurn ? view.currentTurn() : undefined);
-
+      return runSearch(action.query, action.page, file, scan, view.scope, hints, !!excludeTurn);
     case "recent": {
-      const { rendered } = view.load(false);
-      return (scopeAll ? "Scope: all\n\n" : "") + formatRecallOutput(rendered.slice(-RECENT_COUNT), action.query);
+      const recent: MessageRef[] = [];
+      scan((ref) => {
+        if (!ref.onPath) return;
+        if (recent.length === RECENT_COUNT) recent.shift();
+        recent.push(ref);
+      });
+      const shown = recent.map((ref) => render(ref, readMessage(file, ref)));
+      return (scopeAll ? "Scope: all\n\n" : "") + formatRecallOutput(shown, action.query);
     }
   }
-};
+}
 
 /** Tool output shown with an expanded call, clipped so one expand cannot flood the context. */
 export const PAIRED_RESULT_CHARS = 4000;
@@ -198,127 +175,151 @@ const toolCallIds = (msg: Message | undefined): string[] =>
  * Entries off the current path are served from the whole session and named in
  * a note.
  */
-const runExpand = (indices: number[], view: RecallView): string => {
-  const pools = view.scope === "all" ? [view] : [view, view.widen()];
-  const lookup = (i: number) => {
-    for (const v of pools) {
-      const { rendered, rawMessages } = v.load(true);
-      // The entry itself, not an extension message shown under the same #N.
-      const pos = rendered.findIndex((m) => m.index === i && !m.attached);
-      if (pos >= 0) return { entry: rendered[pos], raw: rawMessages[pos], v, pos };
-    }
-    return undefined;
-  };
-
-  const found = indices.map((i) => ({ i, hit: Number.isInteger(i) ? lookup(i) : undefined }));
-  const invalid = found.filter((f) => !f.hit).map((f) => f.i);
-  if (invalid.length > 0) return `Cannot expand indices outside session history: ${invalid.join(", ")}`;
-
-  const offPath = found.filter((f) => f.hit!.v !== view).map((f) => `#${f.i}`);
+function* runExpand(indices: number[], file: SessionFile, scan: Scan, scopeAll: boolean) {
   const requested = new Set(indices);
-  const out: SearchHit[] = [];
-  for (const { hit } of found) {
-    const { entry, raw, v, pos } = hit!;
-    const { rendered, rawMessages } = v.load(true);
-    const under = rendered.flatMap((m, j) => (m.attached && m.index === entry.index ? [j] : []));
-    out.push(...under.filter((j) => j < pos).map((j) => rendered[j]));
-    out.push(entry);
-    const ids = new Set(toolCallIds(raw));
-    for (let j = pos + 1; j < rendered.length && ids.size > 0; j++) {
-      const r = rawMessages[j] as any;
-      // A call's results come before the next assistant message; past it, a
-      // reused id (after an interrupted call) belongs to a later call.
-      if (r?.role === "assistant") break;
-      if (r?.role !== "toolResult" || !ids.has(r.toolCallId)) continue;
-      ids.delete(r.toolCallId);
-      const res = rendered[j];
-      if (requested.has(res.index)) continue;
-      const summary = res.summary.length > PAIRED_RESULT_CHARS
-        ? `${res.summary.slice(0, PAIRED_RESULT_CHARS)}\n...[result of #${entry.index} clipped at ${PAIRED_RESULT_CHARS} of ${res.summary.length} chars; expand:[${res.index}] for all of it]`
-        : res.summary;
-      out.push({ ...res, summary });
-    }
-    out.push(...under.filter((j) => j > pos).map((j) => rendered[j]));
+  const byIndex = new Map<number, MessageRef>();
+  const attached = new Map<number, MessageRef[]>();
+  const paired = new Map<number, MessageRef[]>();
+  interface PendingCall { index: number; ids: Set<string> }
+  let path: PendingCall | undefined;
+  let wide: PendingCall | undefined;
+  function append(map: Map<number, MessageRef[]>, index: number, ref: MessageRef) {
+    const list = map.get(index);
+    if (list) list.push(ref);
+    else map.set(index, [ref]);
   }
-
-  const header = `Expanded ${indices.map((i) => `#${i}`).join(", ")}`;
-  const note = offPath.length > 0
-    ? `${offPath.join(", ")} ${offPath.length === 1 ? "is" : "are"} not on the current conversation path (edited or retried branch).\n\n`
-    : "";
-  return (view.scope === "all" ? "Scope: all\n\n" : "") + note + formatRecallOutput(out, undefined, header);
-};
+  scan((ref, msg) => {
+    if (ref.attached) {
+      if (requested.has(ref.index)) append(attached, ref.index, ref);
+      return;
+    }
+    if (requested.has(ref.index)) byIndex.set(ref.index, ref);
+    if (ref.role === "assistant") {
+      const call = requested.has(ref.index) ? { index: ref.index, ids: new Set(toolCallIds(msg)) } : undefined;
+      if (ref.onPath) path = call;
+      wide = ref.onPath ? undefined : call;
+    } else if (ref.role === "toolResult" && ref.toolCallId !== undefined) {
+      for (const call of [wide, ref.onPath ? path : undefined]) {
+        if (call?.ids.delete(ref.toolCallId) && !requested.has(ref.index)) append(paired, call.index, ref);
+      }
+    }
+  });
+  const invalid = indices.filter((i) => !byIndex.has(i));
+  if (invalid.length) {
+    yield `Cannot expand indices outside session history: ${invalid.join(", ")}`;
+    return;
+  }
+  const offPath = indices.filter((i) => !byIndex.get(i)?.onPath).map((i) => `#${i}`);
+  if (scopeAll) yield "Scope: all\n\n";
+  if (offPath.length) yield `${offPath.join(", ")} ${offPath.length === 1 ? "is" : "are"} not on the current conversation path (edited or retried branch).\n\n`;
+  if (!indices.length) { yield formatRecallOutput([]); return; }
+  yield `Expanded ${indices.map((i) => `#${i}`).join(", ")}:`;
+  function show(ref: MessageRef, call?: number): string {
+    const entry = render(ref, readMessage(file, ref), true);
+    if (call !== undefined) {
+      let length = 0;
+      let preview = "";
+      for (const chunk of file.parts(entry.summary)) {
+        length += chunk.length;
+        if (preview.length < PAIRED_RESULT_CHARS) preview += chunk.slice(0, PAIRED_RESULT_CHARS - preview.length);
+      }
+      if (length > PAIRED_RESULT_CHARS) {
+        entry.summary = `${preview}\n...[result of #${call} clipped at ${PAIRED_RESULT_CHARS} of ${length} chars; expand:[${ref.index}] for all of it]`;
+      }
+    }
+    return "\n\n" + formatRecallEntry(entry);
+  }
+  for (const index of indices) {
+    const ref = byIndex.get(index)!;
+    const under = (attached.get(index) ?? []).filter((other) => !ref.onPath || other.onPath);
+    for (const ext of under) if (ext.at.offset < ref.at.offset) yield show(ext);
+    yield show(ref);
+    for (const result of paired.get(index) ?? []) yield show(result, index);
+    for (const ext of under) if (ext.at.offset > ref.at.offset) yield show(ext);
+  }
+}
 
 /**
  * Entries #from..#to in order, RANGE_PAGE_SIZE per page, same per-entry clip
  * as search and recent. Indices are the global #N space shared with summaries
  * (global-indices.ts), so a ref copied from a summary lands on its message.
  */
-const runRange = (range: unknown[], page: number, view: RecallView): string => {
+function runRange(range: unknown[], page: number, file: SessionFile, scan: Scan, all: boolean): string {
   const [from, to] = range;
   if (range.length !== 2 || !Number.isInteger(from) || !Number.isInteger(to) || (from as number) < 0 || (from as number) > (to as number)) {
     return `Invalid range ${JSON.stringify(range)}: use range:[from, to] with two #N indices, from <= to.`;
   }
   const lo = from as number;
   let hi = to as number;
-  const scopeAll = view.scope === "all";
-  const { rendered } = view.load(false);
-  let entries = rendered.filter((m) => m.index >= lo && m.index <= hi);
-
-  if (entries.length === 0) {
-    if (!scopeAll) {
-      const wide = view.widen();
-      if (wide.load(false).rendered.some((m) => m.index >= lo && m.index <= hi)) {
-        return OFF_PATH_NOTE + runRange(range, page, wide);
-      }
-    }
-    const last = rendered[rendered.length - 1];
-    return `No messages #${lo}..#${hi} in session history${last ? ` (last entry is #${last.index})` : ""}.`;
+  const start = (page - 1) * RANGE_PAGE_SIZE;
+  const path = { count: 0, last: -1, page: [] as MessageRef[] };
+  const wide = { count: 0, last: -1, page: [] as MessageRef[] };
+  function consider(pool: typeof path, ref: MessageRef) {
+    pool.last = ref.index;
+    if (ref.index < lo || ref.index > hi) return;
+    if (pool.count++ >= start && pool.page.length < RANGE_PAGE_SIZE) pool.page.push(ref);
   }
-
-  // A range past the end is read up to the last entry, and the header says so.
-  const lastIndex = rendered[rendered.length - 1].index;
+  scan((ref) => {
+    if (ref.onPath) consider(path, ref);
+    if (!all && !path.count) consider(wide, ref);
+  });
+  const fallback = !path.count && wide.count > 0;
+  const scopeAll = all || fallback;
+  const { count, last: lastIndex, page: entries } = fallback ? wide : path;
+  if (!count) {
+    return `No messages #${lo}..#${hi} in session history${lastIndex >= 0 ? ` (last entry is #${lastIndex})` : ""}.`;
+  }
+  const note = fallback ? OFF_PATH_NOTE : "";
   const clamped = hi > lastIndex;
   if (clamped) hi = lastIndex;
 
-  const totalPages = Math.ceil(entries.length / RANGE_PAGE_SIZE);
-  const counts = `${entries.length} messages${scopeAll ? ", scope: all" : ""}${clamped ? `, #${hi} is the last entry` : ""}`;
+  const totalPages = Math.ceil(count / RANGE_PAGE_SIZE);
+  const counts = `${count} messages${scopeAll ? ", scope: all" : ""}${clamped ? `, #${hi} is the last entry` : ""}`;
   if (page > totalPages) {
-    return `Page ${page} is outside the available range 1-${totalPages} (#${lo}..#${hi}: ${counts}). Use a page between 1 and ${totalPages}.`;
+    return note + `Page ${page} is outside the available range 1-${totalPages} (#${lo}..#${hi}: ${counts}). Use a page between 1 and ${totalPages}.`;
   }
-  const start = (page - 1) * RANGE_PAGE_SIZE;
   const header = totalPages > 1
     ? `Range #${lo}..#${hi}, page ${page}/${totalPages} (${counts})`
     : `Range #${lo}..#${hi} (${counts})`;
   const footer = page < totalPages
     ? `\n--- Use range:[${lo}, ${hi}] page:${page + 1}${scopeAll ? " scope:'all'" : ""} for the next ${RANGE_PAGE_SIZE} ---`
     : "";
-  return formatRecallOutput(entries.slice(start, start + RANGE_PAGE_SIZE), undefined, header) + footer;
-};
+  return note + formatRecallOutput(entries.map((ref) => render(ref, readMessage(file, ref))), undefined, header) + footer;
+}
 
-/**
- * Search with the current turn left out of the corpus, not just out of the
- * results: filtering afterwards let turn entries win the regex path (so the
- * term fallback never ran), set the relative floor, and fill the hit cap,
- * which hid earlier matches.
- */
-const searchBefore = (view: RecallView, query: string, skip: Set<number> | undefined) => {
-  const { rendered, rawMessages } = view.load(false);
-  if (!skip?.size) return searchEntriesDetailed(rendered, rawMessages, query);
-  const keep = rendered.map((m) => !skip.has(m.index));
-  return searchEntriesDetailed(rendered.filter((_, i) => keep[i]), rawMessages.filter((_, i) => keep[i]), query);
-};
-
-const runSearch = (query: string, page: number, view: RecallView, hints: RecallPagingHints, skip?: Set<number>): string => {
-  const { hits, totalBeforeCap, truncated } = searchBefore(view, query, skip);
-  if (hits.length === 0 && view.scope === "lineage") {
-    const wide = view.widen();
-    if (searchBefore(wide, query, skip).hits.length > 0) {
-      return OFF_PATH_NOTE + runSearch(query, page, wide, hints, skip);
+function runSearch(query: string, page: number, file: SessionFile, scan: Scan,
+  scope: RecallScope, hints: RecallPagingHints, excludeTurn: boolean): string {
+  const search = createSearch<MessageRef>(query, (ref, display) => {
+    const msg = readMessage(file, ref);
+    const entry = display ? render(ref, msg) : { index: ref.index, ...searchFields(msg, ref.attached) };
+    return { entry, msg };
+  }, file.parts);
+  const skip = new Set<number>();
+  let offPath = false;
+  scan((ref, msg) => {
+    if (excludeTurn && ref.onPath && !ref.attached) {
+      if (msg.role === "user") { skip.clear(); skip.add(ref.index); }
+      else if (skip.size) skip.add(ref.index);
+    }
+    if (!ref.onPath) offPath = true;
+    if ((!ref.onPath && scope === "lineage") || (search.isPattern && excludeTurn)) search.add(ref);
+    else search.add(ref, searchFields(msg, ref.attached), msg);
+  });
+  if (skip.size === 1) skip.clear();
+  const earlier = (ref: MessageRef) => !skip.has(ref.index);
+  let result = search.rank((ref) => (scope === "all" || ref.onPath) && earlier(ref));
+  let note = "";
+  if (!result.hits.length && scope === "lineage" && offPath) {
+    const wide = search.rank(earlier);
+    if (wide.hits.length) {
+      result = wide;
+      scope = "all";
+      note = OFF_PATH_NOTE;
     }
   }
-  if (hits.length === 0 && skip?.size) {
-    const inTurn = searchEntriesDetailed(view.load(false).rendered, view.load(false).rawMessages, query).hits
-      .filter((h) => skip.has(h.index)).length;
+  const { hits, totalBeforeCap, truncated, display } = result;
+  if (!hits.length && skip.size) {
+    const inTurn = search.rank((ref) => scope === "all" || ref.onPath).hits.filter((h) => skip.has(h.ref.index)).length;
     if (inTurn > 0) {
       return `No earlier matches for "${query}"; its ${inTurn} match${inTurn === 1 ? " is" : "es are"} in the current turn, which is already in your context.`;
     }
@@ -326,7 +327,7 @@ const runSearch = (query: string, page: number, view: RecallView, hints: RecallP
   // Single source of truth for page count: hits.length, the same array
   // that's actually paginated below (already floor-filtered and capped).
   const totalPages = Math.ceil(hits.length / SEARCH_PAGE_SIZE);
-  const scopeSuffix = view.scope === "all" ? " (scope: all)" : "";
+  const scopeSuffix = scope === "all" ? " (scope: all)" : "";
   // The hard cap can discard genuine matches; hits.length alone would then
   // understate the real total. Say so explicitly. Neutral wording ("showing",
   // not "showing top"): regex-path hits are chronological with no relevance
@@ -339,27 +340,25 @@ const runSearch = (query: string, page: number, view: RecallView, hints: RecallP
   // beyond it isn't "no matches": say which pages exist instead of falling
   // through to formatRecallOutput's zero-hit message, which would be false.
   if (hits.length > 0 && page > totalPages) {
-    return `Page ${page} is outside the available range 1-${totalPages} ` +
+    return note + `Page ${page} is outside the available range 1-${totalPages} ` +
       `(${hits.length} matches${scopeSuffix}${truncationNote}). ` +
-      hints.outOfRange(query, view.scope, totalPages, truncated);
+      hints.outOfRange(query, scope, totalPages, truncated);
   }
 
   const start = (page - 1) * SEARCH_PAGE_SIZE;
-  const pageHits = hits.slice(start, start + SEARCH_PAGE_SIZE);
+  const pageHits = hits.slice(start, start + SEARCH_PAGE_SIZE).map(display);
   const header = totalPages > 1
     ? `Page ${page}/${totalPages} (${hits.length} total matches${scopeSuffix}${truncationNote})`
     : `${hits.length} matches${scopeSuffix}${truncationNote}`;
-  const around = pageHits.length > 0 && hints.aroundHit ? hints.aroundHit(pageHits[0].index, view.scope) : "";
-  const footer = page < totalPages ? hints.nextPage(query, view.scope, page + 1) : "";
-  return formatRecallOutput(pageHits, query, header) + around + footer;
-};
+  const around = pageHits.length > 0 && hints.aroundHit ? hints.aroundHit(pageHits[0].index, scope) : "";
+  const footer = page < totalPages ? hints.nextPage(query, scope, page + 1) : "";
+  return note + formatRecallOutput(pageHits, query, header) + around + footer;
+}
 
 const WRITES_FILE = /write|edit|patch/i;
 
 /** Files worked on, plus a ready #N:path call for the first file on the page that was written. */
-const runTouched = (page: number | undefined, view: RecallView): string => {
-  const { rendered, rawMessages } = view.load(false);
-  const touched = getTouchedFiles(rawMessages, rendered);
+const runTouched = (page: number | undefined, touched: TouchedFile[]): string => {
   const text = formatTouchedOutput(touched, page);
   const start = (Math.max(1, page ?? 1) - 1) * TOUCHED_PAGE_SIZE;
   for (const tf of touched.slice(start, start + TOUCHED_PAGE_SIZE)) {
