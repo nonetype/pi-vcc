@@ -13,6 +13,7 @@ const heap = Number(process.env.HEAP ?? 256);
 const rounds = Number(process.env.ROUNDS ?? 5);
 const workloads = {
   hit: { kind: "search", query: "tailneedle" },
+  multi: { kind: "search", query: "sharedkey 세션검색 tailneedle" },
   regex: { kind: "search", query: "tailn.edle" },
   native: { kind: "search", query: "siblingonly.*" },
   miss: { kind: "search", query: "notfoundanywhere" },
@@ -52,6 +53,10 @@ function verify(name, text, count, bytes) {
   switch (name) {
     case "regex":
     case "hit": assert(text.includes(`#${count-1} [assistant]`) && text.endsWith("tailneedle")); break;
+    case "multi":
+      // Only the last payload matches both English terms and survives the relative floor.
+      assert(text.startsWith("1 matches") && text.includes(`#${count-1} [assistant] sharedkey`));
+      break;
     case "miss": assert.equal(text, 'No matches for "notfoundanywhere" in session history.'); break;
     case "many": assert(text.includes(count > 50 ? `of ${count} matches` : "1 matches") && text.includes("sharedkey")); break;
     case "native":

@@ -42,6 +42,9 @@ SIZES=10 SHAPES=many OPS=hit,range ROUNDS=1 WARM=1 node benchmarks/recall.mjs
   `hit` is at the end of the last payload. `many` matches every payload, so
   it tests the result cap only for `SHAPES=many`. `fallback` matches only the
   sibling. `expand` reads the first entry. `range` requests entries 0 to 19.
+  `OPS=multi` searches for `sharedkey 세션검색 tailneedle`. Only the last
+  payload contains both English terms. The Korean word adds search terms
+  that share the same time budget. The check expects just the last payload.
   `OPS=regex` matches the same tail with `tailn.edle`. `OPS=native` uses
   `siblingonly.*` to check that an entry beyond the regex engine's string
   limit does not hide a match in another entry.
@@ -52,10 +55,11 @@ SIZES=10 SHAPES=many OPS=hit,range ROUNDS=1 WARM=1 node benchmarks/recall.mjs
   three more requests in each `hit` and `range` process. A process has a
   120-second timeout. Failures on the current tree set a nonzero exit code.
 
-To check a single large record with both regex paths and a longer series of
-repeated calls, run the following cases separately from the default matrix.
+Run the mixed-language search, oversized regex cases and longer series of
+repeated calls separately from the default matrix.
 
 ```sh
+SIZES=1024 OPS=multi node benchmarks/recall.mjs > benchmarks/out/multi.jsonl
 SIZES=1024 SHAPES=one OPS=regex,native node benchmarks/recall.mjs > benchmarks/out/regex.jsonl
 SIZES=1024 SHAPES=blocks OPS=hit WARM=0 node benchmarks/recall.mjs > benchmarks/out/blocks.jsonl
 SIZES=10,100 SIDES=after OPS=hit WARM=20 node benchmarks/recall.mjs > benchmarks/out/warm.jsonl
@@ -81,7 +85,8 @@ first response counts against cold. A later failure counts against warm.
 `budget` means the search guard aborted the request. The baseline checks a
 three-second deadline after loading the session. Streaming recall counts
 time spent matching keywords or regexes across chunks, excluding file reads
-and document preparation. Reported latency includes all of that work.
+and document preparation. Snippet rendering also falls outside the budget.
+Reported latency includes all of that work.
 `wrong-output` means the response failed validation. No time is imputed for
 failed requests.
 
