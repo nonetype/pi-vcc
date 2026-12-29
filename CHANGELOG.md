@@ -9,7 +9,8 @@ All notable changes to `@sting8k/pi-vcc` are documented in this file.
 - `vcc_recall` and `/pi-vcc-recall` no longer keep the whole session in
   memory. Keyword search can find text near the end of a single message
   larger than the JavaScript string limit. Expand and file previews keep the
-  same 50 KB output cap.
+  same 50 KB output cap. If a regex needs a single string larger than the
+  engine supports, recall warns and still returns matches from other entries.
 
 ## [0.13.2]
 

@@ -232,7 +232,7 @@ const clipLine = (line: string, at: number): string => {
 };
 
 /** Keep two lines on either side and a bounded window of the current line.
- * Only literal terms use multiple chunks. Their longest width bounds overlap. */
+ * For chunked matches the longest possible width bounds the overlap. */
 function lineSnippet(chunks: Iterable<string>, regex: RegExp, width: number): string | undefined {
   const lines: string[] = [];
   let line = 0;
@@ -511,7 +511,8 @@ type SearchFields = Pick<RenderedEntry, "role" | "files" | "attached" | "summary
 interface Candidate<T> {
   ref: T;
   inStats: boolean;
-  regexHit?: boolean;
+  /** Undefined until tested, null when the subject exceeds the engine limit. */
+  regexHit?: boolean | null;
   encoded?: number[];
   counts?: TermCounts;
 }
@@ -524,7 +525,7 @@ function* wrap(prefix: string, body: Iterable<string>, suffix: string) {
 
 /** JS regexes (including backreferences and lookarounds) require one exact
  * string. Never give the engine independent chunks and miss cross-chunk hits. */
-function regexInput(chunks: Iterable<string>, replay: () => Iterable<string>): string {
+function regexInput(chunks: Iterable<string>, replay: () => Iterable<string>): string | null {
   if (Array.isArray(chunks) && chunks.length === 1) return chunks[0];
   // RegExp.input can retain the previous subject while V8 flattens the next.
   // Size one external buffer instead of accumulating JS strings and joining.
@@ -532,9 +533,7 @@ function regexInput(chunks: Iterable<string>, replay: () => Iterable<string>): s
   let wide = false;
   for (const chunk of chunks) {
     length += chunk.length;
-    if (length > constants.MAX_STRING_LENGTH) {
-      throw new RangeError("This entry exceeds the JavaScript regex string limit. Use plain keywords.");
-    }
+    if (length > constants.MAX_STRING_LENGTH) return null;
     wide ||= /[^\x00-\xff]/.test(chunk);
   }
   const encoding = wide ? "utf16le" : "latin1";
@@ -564,6 +563,7 @@ export function createSearch<T>(
   const floor = tuning?.relativeFloor ?? BM25_RELATIVE_FLOOR;
   const rows: Candidate<T>[] = [];
   let regexMs = 0;
+  let incomplete = false;
   function collect(row: Candidate<T>, entry: SearchFields, msg: Message | undefined, pattern: boolean) {
     row.inStats = !entry.attached;
     const text = msg ? fullText(msg, parts) : entry.summary;
@@ -574,6 +574,12 @@ export function createSearch<T>(
     const body = encoded.length ? filteredText(text, parts, encoded) : parts(text);
     const hay = Array.isArray(body) && body.length === 1 ? [prefix + text + suffix] : wrap(prefix, body, suffix);
     const input = whole ? regexInput(hay, () => wrap(prefix, filteredText(text, parts, encoded), suffix)) : undefined;
+    if (input === null) {
+      // Don't lose matches in other entries, or silently claim a complete search.
+      row.regexHit = null;
+      incomplete = true;
+      return;
+    }
     const start = regex ? performance.now() : 0;
     if (pattern && regex) {
       row.regexHit = input === undefined ? matchesParts(hay, regex, raw.length) : regex.test(input);
@@ -615,6 +621,7 @@ export function createSearch<T>(
       const df = new Map<string, number>();
       let n = 0, total = 0;
       for (const row of selected) {
+        if (row.regexHit === null) continue;
         if (!row.counts) {
           const { entry, msg } = load(row.ref);
           collect(row, entry, msg, false);
@@ -649,13 +656,14 @@ export function createSearch<T>(
       const { entry, msg } = load(row.ref, true);
       const text = msg ? fullText(msg, parts) : entry.summary;
       const body = row.encoded ? filteredText(text, parts, row.encoded) : parts(text);
-      const chunks = whole ? [regexInput(body, () => filteredText(text, parts, row.encoded ?? []))] : body;
-      const snippet = lineSnippet(chunks, snip, pattern ? raw.length : Math.max(...widths));
+      const input = whole ? regexInput(body, () => filteredText(text, parts, row.encoded ?? [])) : undefined;
+      if (input === null) throw new Error("Session changed during regex search");
+      const snippet = lineSnippet(input === undefined ? body : [input], snip, pattern ? raw.length : Math.max(...widths));
       return { ...entry, snippet, matchCount: pattern ? 1 : row.counts!.tf.length / 2 };
     }
     return { hits, totalBeforeCap, truncated: hits.length < totalBeforeCap, display };
   }
-  return { add, rank, isPattern: !!regex };
+  return { add, rank, isPattern: !!regex, get incomplete() { return incomplete; } };
 }
 
 export const searchEntriesDetailed = (

@@ -46,7 +46,10 @@ export function withSessionFile<T>(path: string, use: (file: SessionFile) => T, 
       const at = { offset, length };
       let entry;
       try { entry = parse(at, bytes); } catch (err) {
-        if (err instanceof SyntaxError) return;
+        // As in the old line reader, a record whose JSON structure itself
+        // cannot fit a JS string must not hide the rest of the session.
+        if (err instanceof SyntaxError || (err as NodeJS.ErrnoException).code === "ERR_STRING_TOO_LONG" ||
+            (err instanceof RangeError && err.message === "Invalid string length")) return;
         throw err;
       }
       if (entry) visit(entry, at);

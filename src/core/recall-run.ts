@@ -318,11 +318,14 @@ function runSearch(query: string, page: number, file: SessionFile, scan: Scan,
     }
   }
   const { hits, totalBeforeCap, truncated, display } = result;
-  if (!hits.length && skip.size) {
-    const inTurn = search.rank((ref) => scope === "all" || ref.onPath).hits.filter((h) => skip.has(h.ref.index)).length;
-    if (inTurn > 0) {
-      return `No earlier matches for "${query}"; its ${inTurn} match${inTurn === 1 ? " is" : "es are"} in the current turn, which is already in your context.`;
-    }
+  const inTurn = !hits.length && skip.size
+    ? search.rank((ref) => scope === "all" || ref.onPath).hits.filter((h) => skip.has(h.ref.index)).length
+    : 0;
+  if (search.incomplete) {
+    note += "Warning: some entries exceed the JavaScript string limit for this regex. Use plain keywords to include them.\n\n";
+  }
+  if (inTurn > 0) {
+    return note + `No earlier matches for "${query}"; its ${inTurn} match${inTurn === 1 ? " is" : "es are"} in the current turn, which is already in your context.`;
   }
   // Single source of truth for page count: hits.length, the same array
   // that's actually paginated below (already floor-filtered and capped).
