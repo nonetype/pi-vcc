@@ -42,6 +42,16 @@ describe("recall across large JSON strings", () => {
     expect(recall({ query: "foobarbaz bar" })).toContain(`…${expected}…`);
   });
 
+  it("keeps a BM25 tie when only the longer term crosses the preview boundary", () => {
+    // The two occurrences of "aba" overlap, so only the first counts.
+    const row = (id: string, at: number) =>
+      message(id, "user", "!".repeat(at) + "ababaneedle" + "!".repeat(530000 - at));
+    const { recall } = session([row("a", 100), row("b", 298), row("c", 500)], ["a", "b", "c"]);
+    for (const query of ["aba ababaneedle", "aba ababaneedl."]) {
+      expect(recall({ query }).match(/#\d+ \[user\]/g)).toEqual(["#0 [user]", "#1 [user]", "#2 [user]"]);
+    }
+  });
+
   it("discards only encoded runs, even when they span multiple chunks", () => {
     const encoded = "AZ01az".repeat(100000);
     const clear = "Q".repeat(530000) + "longidentifier";

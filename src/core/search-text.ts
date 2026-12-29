@@ -127,15 +127,20 @@ export function frequencies(
   chunks: Iterable<string>, terms: Term[], pattern: boolean, checkBudget: (start: number) => void,
 ) {
   const counts = new Array<number>(terms.length).fill(0);
-  const tails = new Array<string>(terms.length).fill("");
+  // Share one overlap so V8 need not flatten a copy of each chunk per term.
+  // Each term resumes after its last match or at its first undecided start.
+  const overlap = terms.reduce((max, { term }) => Math.max(max, term.length - 1), 0);
+  const starts = new Array<number>(terms.length).fill(0);
+  let tail = "";
   const count = (chunk: string, last: boolean) => {
     const start = performance.now();
+    const hay = tail + chunk;
+    const keepFrom = Math.max(0, hay.length - overlap);
     for (let i = 0; i < terms.length; i++) {
       const { global: re, term } = terms[i];
-      const hay = tails[i] + chunk;
       const boundary = last ? Infinity : hay.length - term.length + 1;
-      re.lastIndex = 0;
-      let end = 0;
+      let end = starts[i];
+      re.lastIndex = end;
       if (pattern) {
         let match;
         while ((match = re.exec(hay)) && match.index < boundary) {
@@ -149,8 +154,9 @@ export function frequencies(
           end = re.lastIndex;
         }
       }
-      if (!last) tails[i] = hay.slice(Math.max(0, end, boundary));
+      if (!last) starts[i] = Math.max(keepFrom, end, boundary) - keepFrom;
     }
+    if (!last) tail = hay.slice(keepFrom);
     checkBudget(start);
   };
   if (Array.isArray(chunks) && chunks.length === 1) count(chunks[0], true);
