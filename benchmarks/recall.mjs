@@ -11,9 +11,10 @@ const mib = 1024 * 1024;
 const baseline = process.env.BASE ?? "44b8f05007974d6ca25698caecbb7332317c536c";
 const heap = Number(process.env.HEAP ?? 256);
 const rounds = Number(process.env.ROUNDS ?? 5);
+const sessionSearch = "\uc138\uc158\uac80\uc0c9";
 const workloads = {
   hit: { kind: "search", query: "tailneedle" },
-  multi: { kind: "search", query: "sharedkey 세션검색 tailneedle" },
+  multi: { kind: "search", query: `sharedkey ${sessionSearch} tailneedle` },
   regex: { kind: "search", query: "tailn.edle" },
   native: { kind: "search", query: "siblingonly.*" },
   miss: { kind: "search", query: "notfoundanywhere" },

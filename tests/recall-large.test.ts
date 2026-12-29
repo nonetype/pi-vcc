@@ -25,13 +25,14 @@ const message = (id: string, role: string, content: unknown) => JSON.stringify({
 
 describe("recall across large JSON strings", () => {
   it("finds a split term, retains its context and counts the lines below it", () => {
-    const text = "x".repeat(131368) + "jointneedle\nline2\nline3\n" + "가나다\n".repeat(70000);
+    const word = "\uac00\ub098\ub2e4";
+    const text = "x".repeat(131368) + "jointneedle\nline2\nline3\n" + `${word}\n`.repeat(70000);
     const { recall } = session([message("a", "user", text)], ["a"]);
     const expected = `#0 [user] …${"x".repeat(289)}jointneedle\nline2\nline3\n...(70001 lines below)`;
     for (const query of ["jointneedle", "jointn.edle", "jointn.edle.*", "jointneedle absent?"]) {
       expect(recall({ query })).toContain(expected);
     }
-    expect(recall({ query: "가나다" })).toContain("line2\nline3\n가나다\n가나다\n가나다");
+    expect(recall({ query: word })).toContain(`line2\nline3\n${word}\n${word}\n${word}`);
   });
 
   it("centers on the earliest term even if a later term finishes in the previous chunk", () => {
@@ -62,13 +63,14 @@ describe("recall across large JSON strings", () => {
   });
 
   it("counts the original UTF-8 bytes and follows escapes at a chunk boundary", () => {
-    const text = "가" + "a".repeat(2041) + '😀"\\\n' + "본문".repeat(100000) + " endmarker";
+    const body = "\ubcf8\ubb38";
+    const text = "\uac00" + "a".repeat(2041) + '😀"\\\n' + body.repeat(100000) + " endmarker";
     const row = message("a", "user", text).replace("😀", "\\ud83d\\ude00");
     const { recall } = session([row], ["a"]);
     expect(recall({ query: "endmarker" })).toEndWith("endmarker");
     const output = recall({ expand: [0] });
     expect(output).toContain(`of ${Buffer.byteLength(`Expanded #0:\n\n#0 [user] ${text}`)} bytes`);
-    expect(output).toContain('😀"\\\n본문');
+    expect(output).toContain('😀"\\\n' + body);
     expect(output).not.toContain("�");
   });
 

@@ -42,9 +42,10 @@ SIZES=10 SHAPES=many OPS=hit,range ROUNDS=1 WARM=1 node benchmarks/recall.mjs
   `hit` is at the end of the last payload. `many` matches every payload, so
   it tests the result cap only for `SHAPES=many`. `fallback` matches only the
   sibling. `expand` reads the first entry. `range` requests entries 0 to 19.
-  `OPS=multi` searches for `sharedkey 세션검색 tailneedle`. Only the last
-  payload contains both English terms. The Korean word adds search terms
-  that share the same time budget. The check expects just the last payload.
+  `OPS=multi` combines `sharedkey` and `tailneedle` with a four-character
+  term that expands into overlapping pairs. All terms share one time budget.
+  Only the last payload contains both English terms. The check expects it
+  to be the only result above the relative floor.
   `OPS=regex` matches the same tail with `tailn.edle`. `OPS=native` uses
   `siblingonly.*` to check that an entry beyond the regex engine's string
   limit does not hide a match in another entry.

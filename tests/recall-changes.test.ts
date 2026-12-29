@@ -62,9 +62,10 @@ describe("vcc_recall across calls to the same session", () => {
 
   it("picks up an incomplete JSONL row when the tail is finished", async () => {
     const { file, state, recall } = makeSession(msg("original", null, "original"));
-    const tail = msg("tail", "original", "tailtag 한글 restored");
+    const marker = "\ud55c\uae00";
+    const tail = msg("tail", "original", `tailtag ${marker} restored`);
     const row = Buffer.from(jsonl(tail));
-    const split = row.indexOf("한") + 1;
+    const split = row.indexOf(marker) + 1;
     const params = { query: "tailtag", scope: "all" };
     appendFileSync(file, row.subarray(0, split));
     expect(await recall(params)).toBe('No matches for "tailtag" in session history.');
@@ -73,7 +74,7 @@ describe("vcc_recall across calls to the same session", () => {
     state.entries.push(tail);
     const output = await recall(params);
     expect(output).toContain("1 matches");
-    expect(output).toContain("#1 [assistant] tailtag 한글 restored");
+    expect(output).toContain(`#1 [assistant] tailtag ${marker} restored`);
   });
 
   it("drops stale matches on same-size replacement and then truncation", async () => {

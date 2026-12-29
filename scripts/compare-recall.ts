@@ -21,16 +21,21 @@ const call = (id: string, name: string, args: Record<string, unknown>) => ({
   message: { role: "assistant", content: [{ type: "toolCall", id: `call-${id}`, name, arguments: args }] },
 });
 
+const cacheInvalidation = "\uce90\uc2dc\ubb34\ud6a8\ud654";
+const cacheExpiry = "\uce90\uc2dc \ub9cc\ub8cc";
+const missingKey = "\uc5c6\ub294\ud0a4";
+const endMarker = "\ud55c\uae00 endmarker";
+
 const docs = [
   ...Array.from({ length: 60 }, (_, i) => `packet retry record ${i}`),
   "packet packet packet checksum cache",
-  `zero\none\ntwo\n${"prefix ".repeat(50)}packet checksum checksum cache 캐시무효화\nfour\nfive\nsix`,
-  "캐시 만료 cache refill",
+  `zero\none\ntwo\n${"prefix ".repeat(50)}packet checksum checksum cache ${cacheInvalidation}\nfour\nfive\nsix`,
+  `${cacheExpiry} cache refill`,
 ].map((text, i) => user(`doc-${i}`, text));
 const queries = [
-  "packet", "packet checksum", "캐시무효화 cache", "Packet packet",
+  "packet", "packet checksum", `${cacheInvalidation} cache`, "Packet packet",
   "packet.*record", "^user ", "Which packet record?", "no_such_token",
-  "packet packet cache", "(?=packet)", "checksum|refill", "cache.*없는키", "[", "packet [", "캐시 만료", "the", "record$", "a?", "packet checksum cache",
+  "packet packet cache", "(?=packet)", "checksum|refill", `cache.*${missingKey}`, "[", "packet [", cacheExpiry, "the", "record$", "a?", "packet checksum cache",
 ];
 
 const writes = Array.from({ length: 6 }, (_, i) => call(`write-${i}`, "write", {
@@ -47,7 +52,7 @@ const attachment = {
 };
 // The longer term starts before the shorter one but crosses a read boundary.
 const large = user("large", "0123456789".repeat(13136) + "-----!foobarbaz" +
-  " message".repeat(60000) + "\n한글 endmarker");
+  " message".repeat(60000) + `\n${endMarker}`);
 const active = [
   ...docs, hidden, ...writes, attachment, large,
   user("question", "Which packet record? liveonly branchonly"),
@@ -64,7 +69,7 @@ const toolCases: Record<string, unknown>[] = [
   { query: "foobarbaz bar" },
   { query: "foobarb.z" },
   { query: "foo.*baz" },
-  { query: "한글 endmarker" },
+  { query: endMarker },
   { query: "endmarker absent?" },
   { range: [largeIndex, largeIndex] },
   { expand: [largeIndex] },
